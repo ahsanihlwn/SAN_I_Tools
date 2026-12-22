@@ -108,13 +108,37 @@ def raw_to_sparse(
 
         # Read in 4 MiB host I/O batches for high throughput
         batch_blocks = max(1, (4 * 1024 * 1024) // block_size)
+        zero_batch = b"\x00" * (batch_blocks * block_size)
         remaining = total_blocks
+        processed = 0
+        progress_step = max(batch_blocks, (4 * 1024 * 1024 * 1024) // block_size)
+        next_progress = progress_step
         while remaining > 0:
             to_read = min(remaining, batch_blocks)
             buf = src.read(to_read * block_size)
             if len(buf) != to_read * block_size:
                 raise SparseImageError("Unexpected EOF while reading source payload")
             remaining -= to_read
+            processed += to_read
+
+            # Fast path: entire 4 MiB batch is all zeros
+            if (
+                treat_zero_as_dont_care
+                and to_read == batch_blocks
+                and buf == zero_batch
+            ):
+                if pending_kind != CHUNK_TYPE_DONT_CARE:
+                    flush_pending()
+                    pending_kind = CHUNK_TYPE_DONT_CARE
+                pending_blocks += to_read
+                if processed >= next_progress:
+                    print(
+                        f"      ... sparse progress: {(processed * block_size) / (1024**3):.1f} / "
+                        f"{length / (1024**3):.1f} GiB",
+                        flush=True,
+                    )
+                    next_progress += progress_step
+                continue
 
             for i in range(to_read):
                 blk = buf[i * block_size : (i + 1) * block_size]
@@ -147,6 +171,14 @@ def raw_to_sparse(
                         pending_kind = CHUNK_TYPE_RAW
                     pending_raw_buf.extend(blk)
                     pending_blocks += 1
+
+            if processed >= next_progress:
+                print(
+                    f"      ... sparse progress: {(processed * block_size) / (1024**3):.1f} / "
+                    f"{length / (1024**3):.1f} GiB",
+                    flush=True,
+                )
+                next_progress += progress_step
 
         flush_pending()
 

@@ -203,8 +203,22 @@ try {
     $espLetter = Find-FreeDriveLetter
     $winLetter = Find-FreeDriveLetter -Exclude @($espLetter)
 
-    $espPart = New-Partition -DiskNumber $TargetDiskNumber -Size ($EspSizeMiB * 1MB) -GptType "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}" -DriveLetter $espLetter
+    $espPart = New-Partition -DiskNumber $TargetDiskNumber -Size ($EspSizeMiB * 1MB) -GptType "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
     Format-Volume -Partition $espPart -FileSystem FAT32 -NewFileSystemLabel "SAN_ESP" -Confirm:$false | Out-Null
+
+    # Assign temporary drive letter to ESP via diskpart (New-Partition -DriveLetter rejects ESP GUID on Windows 11)
+    $dpAssign = Join-Path $env:TEMP ("san_esp_assign_" + [guid]::NewGuid().ToString("N") + ".txt")
+    @(
+        "select disk $TargetDiskNumber",
+        "select partition $($espPart.PartitionNumber)",
+        "assign letter=$espLetter"
+    ) | Set-Content -LiteralPath $dpAssign -Encoding ASCII
+    try {
+        Invoke-Checked "diskpart.exe" @("/s", $dpAssign)
+    } finally {
+        Remove-Item -LiteralPath $dpAssign -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 400
 
     if ($MsrSizeMiB -gt 0) {
         New-Partition -DiskNumber $TargetDiskNumber -Size ($MsrSizeMiB * 1MB) -GptType "{e3c9e316-0b5c-4db8-817d-f92df00215ae}" | Out-Null
@@ -232,7 +246,15 @@ try {
     # 3. Mount Windows 11 ARM64 ISO READ-ONLY (never touches source ISO)
     Write-Host "[3/8] Mounting Windows ISO Read-Only: $WindowsIso" -ForegroundColor Cyan
     $mountedIso = Mount-DiskImage -ImagePath (Resolve-Path -LiteralPath $WindowsIso).Path -Access ReadOnly -PassThru
-    $isoVol = $mountedIso | Get-Volume | Select-Object -First 1
+    $isoVol = $null
+    for ($try = 0; $try -lt 20; $try++) {
+        $isoVol = $mountedIso | Get-Volume | Where-Object { $_.DriveLetter } | Select-Object -First 1
+        if ($isoVol) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $isoVol) {
+        throw "Mounted ISO did not receive a Windows drive letter: $WindowsIso"
+    }
     $isoRoot = "$($isoVol.DriveLetter):"
     $installImage = Join-Path $isoRoot "sources\install.wim"
     if (-not (Test-Path -LiteralPath $installImage)) {
