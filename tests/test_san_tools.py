@@ -27,6 +27,7 @@ if str(TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLS_ROOT))
 
 from backends.fastboot_sparse import run_fastboot_sparse_deploy
+from backends.installer_sparse import run_installer_sparse_deploy
 from backends.virtual_disk import run_virtual_disk_deploy
 from core.backup_guard import (
     assert_partition_writable,
@@ -35,6 +36,7 @@ from core.backup_guard import (
 )
 from core.board_bridge import SanToolsError, load_defaults, resolve_board_bundle
 from core.gpt_builder import GptError, build_gpt_blocks, plan_nested_windows_gpt, verify_gpt_image
+from core.installer_img import SourceFileSpec, build_installer_sparse_image
 from core.sparse_img import SparseImageError, raw_to_sparse, sparse_to_raw, verify_sparse_image, vhdx_to_sparse
 from core.testmode_policy import audit_driver_signatures, build_testmode_plan
 from core.vhdx_builder import (
@@ -255,12 +257,48 @@ class TestSanToolsCore(unittest.TestCase):
             self.assertEqual(fb_res["status"], "DRY_RUN_READY")
             self.assertTrue(fb_res["plan"]["test_mode"]["auto_extend_c_on_first_boot"])
 
+            # 3. Compact Virtual Installer Flashdisk dry-run
+            vi_res = run_installer_sparse_deploy(
+                bundle,
+                windows_iso=fake_iso,
+                work_dir=tdir / "vi_work",
+                dry_run=True,
+            )
+            self.assertEqual(vi_res["status"], "DRY_RUN_READY")
+            self.assertEqual(vi_res["transport"], "installer_sparse")
+
+    def test_streaming_virtual_installer_4kn_gpt_fat32_exfat_sparse(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            simg = tdir / "installer.simg"
+            rep = build_installer_sparse_image(
+                output_simg=simg,
+                esp_files=[
+                    SourceFileSpec("EFI/Boot/bootaa64.efi", data=b"MZ" + b"\x11" * 4096),
+                    SourceFileSpec("EFI/Microsoft/Boot/BCD", data=b"regf" + b"\x22" * 4096),
+                    SourceFileSpec("sources/boot.wim", data=b"MSWIM" + b"\x33" * 65536),
+                ],
+                installer_files=[
+                    SourceFileSpec("sources/install.wim", data=b"MSWIM" + b"\x44" * 131072),
+                    SourceFileSpec("$WinPEDriver$/Bus/MtkUfshciBus.inf", data=b"[Version]\r\n"),
+                    SourceFileSpec("SAN_I/SetupComplete.cmd", data=b"@echo off\r\n"),
+                ],
+                sector_bytes=4096,
+                esp_mib=300,
+                extra_headroom_mib=16,
+            )
+            self.assertTrue(rep["gpt_verified"]["valid"])
+            self.assertTrue(rep["sparse_verified"]["valid"])
+            self.assertEqual(rep["gpt_verified"]["partitions"], ["SAN_ESP", "SAN_INSTALLER"])
+            self.assertLess(rep["sparse_report"]["sparse_bytes"], 4 * 1024 * 1024)
+
     def test_powershell_scripts_parse_cleanly(self):
         if os.name != "nt":
             self.skipTest("PowerShell parser check runs on Windows")
         for ps1 in (
             TOOLS_ROOT / "scripts" / "Extract-DriverCerts.ps1",
             TOOLS_ROOT / "scripts" / "Invoke-SanWindowsDeploy.ps1",
+            TOOLS_ROOT / "scripts" / "Invoke-SanBootWimPatch.ps1",
         ):
             cmd = [
                 "powershell",

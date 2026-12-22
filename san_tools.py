@@ -33,6 +33,7 @@ if str(TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLS_ROOT))
 
 from backends.fastboot_sparse import run_fastboot_sparse_deploy
+from backends.installer_sparse import run_installer_sparse_deploy
 from backends.usb_agent_bridge import invoke_san_agent
 from backends.virtual_disk import list_usb_virtual_disks, run_virtual_disk_deploy
 from core.backup_guard import assert_partition_writable, validate_android_boot_image
@@ -155,6 +156,26 @@ def cmd_deploy_virtual_disk(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_deploy_installer(args: argparse.Namespace) -> int:
+    b = _bundle_from_args(args)
+    work_dir = args.work_dir or (TOOLS_ROOT / "work" / b.codename / "virtual_installer")
+    boot_img = args.boot_img or b.boot_image_candidate
+    res = run_installer_sparse_deploy(
+        b,
+        windows_iso=args.iso,
+        work_dir=work_dir,
+        esp_mib=args.esp_mib,
+        allow_unsigned=args.allow_unsigned,
+        disable_testmode=args.no_testmode,
+        boot_image=boot_img if args.flash_boot else None,
+        boot_slot=args.slot,
+        do_flash=args.flash,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps({k: v for k, v in res.items() if k != "plan"}, indent=2))
+    return 0
+
+
 def cmd_deploy_fastboot(args: argparse.Namespace) -> int:
     b = _bundle_from_args(args)
     work_dir = args.work_dir or (TOOLS_ROOT / "work" / b.codename / "fastboot_sparse")
@@ -167,6 +188,26 @@ def cmd_deploy_fastboot(args: argparse.Namespace) -> int:
         image_index=args.index,
         esp_mib=args.esp_mib,
         msr_mib=args.msr_mib,
+        allow_unsigned=args.allow_unsigned,
+        disable_testmode=args.no_testmode,
+        boot_image=boot_img if args.flash_boot else None,
+        boot_slot=args.slot,
+        do_flash=args.flash,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps({k: v for k, v in res.items() if k != "plan"}, indent=2))
+    return 0
+
+
+def cmd_deploy_installer(args: argparse.Namespace) -> int:
+    b = _bundle_from_args(args)
+    work_dir = args.work_dir or (TOOLS_ROOT / "work" / b.codename / "virtual_installer")
+    boot_img = args.boot_img or b.boot_image_candidate
+    res = run_installer_sparse_deploy(
+        b,
+        windows_iso=args.iso,
+        work_dir=work_dir,
+        esp_mib=args.esp_mib,
         allow_unsigned=args.allow_unsigned,
         disable_testmode=args.no_testmode,
         boot_image=boot_img if args.flash_boot else None,
@@ -282,6 +323,21 @@ def build_parser() -> argparse.ArgumentParser:
     pf.add_argument("--slot", default="boot_a", help="Target boot slot (boot_a or boot_b)")
     pf.add_argument("--dry-run", action="store_true", help="Generate plan & export certs without building VHDX or flashing")
 
+    pi = sub.add_parser(
+        "deploy-installer",
+        help="Build compact ~8.2 GiB Virtual Installer Flashdisk (.simg, zero 28 GiB VHDX) & flash userdata",
+    )
+    pi.add_argument("--iso", type=Path, required=True, help="Official Windows 11 ARM64 .iso (read-only)")
+    pi.add_argument("--esp-mib", type=int, default=1024, help="SAN_ESP FAT32 size in MiB (default: 1024)")
+    pi.add_argument("--work-dir", type=Path, help="Working directory (needs only ~9-10 GiB free!)")
+    pi.add_argument("--allow-unsigned", action="store_true")
+    pi.add_argument("--no-testmode", action="store_true")
+    pi.add_argument("--flash", action="store_true", help="Flash Virtual Installer .simg to userdata via fastboot")
+    pi.add_argument("--flash-boot", action="store_true", help="Also flash verified SAN I boot.img to --slot")
+    pi.add_argument("--boot-img", type=Path, help="Explicit SAN I UEFI boot.img path")
+    pi.add_argument("--slot", default="boot_a", help="Target boot slot (boot_a or boot_b)")
+    pi.add_argument("--dry-run", action="store_true", help="Generate plan & export certs without building .simg")
+
     prs = sub.add_parser("raw-to-sparse", help="Convert raw disk image or Fixed VHDX payload -> Android Sparse .simg")
     prs.add_argument("input", type=Path)
     prs.add_argument("output", type=Path)
@@ -312,6 +368,7 @@ def main(argv: list[str] | None = None) -> int:
         "list-disks": cmd_list_disks,
         "deploy-virtual-disk": cmd_deploy_virtual_disk,
         "deploy-fastboot": cmd_deploy_fastboot,
+        "deploy-installer": cmd_deploy_installer,
         "raw-to-sparse": cmd_raw_to_sparse,
         "verify-sparse": cmd_verify_sparse,
         "flash-uefi": cmd_flash_uefi,
