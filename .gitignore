@@ -1,0 +1,18 @@
+# SAN_I_Tools build / staging / deploy artifacts (NEVER commit user ISOs, VHDX, or device NV backups!)
+__pycache__/
+*.py[cod]
+work/
+out/
+backups/
+*.vhdx
+*.vhd
+*.simg
+*.raw
+*.img
+*.iso
+*.wim
+*.esd
+*.pfx
+*.p12
+*.key
+*.log

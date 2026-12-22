@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# ==============================================================================
+# SAN_I_Tools — Common Windows ARM64 Deployment Defaults
+# ==============================================================================
+# Shared across all MediaTek ARM64 boards configured in SAN_UEFI.
+# Board-specific overrides (such as sector_bytes 4096 for UFS vs 512 for eMMC)
+# are read automatically from board.sancfg or overridden via CLI flags.
+
+[paths]
+# Default relative location of sibling SAN_UEFI checkout (overridable via CLI)
+san_uefi_dir     = "../SAN_UEFI"
+final_driver_dir = "../FINAL_DRIVER"
+
+[partitioning]
+# Nested GPT strictly inside userdata — ZERO modifications to Android Outer GPT!
+esp_mib                = 512
+msr_mib                = 16
+# Optional: > 0 splits userdata into Windows (C:) + Data (D:) NTFS
+# 0 = allocate all remaining userdata space to Windows (C:)
+data_partition_gib     = 0
+# Offline Fixed VHDX staging size for Fastboot Sparse (.simg) mode
+# On first boot, SetupComplete / SanFirstBoot automatically extends C: to fill userdata.
+fastboot_vhdx_gib      = 16
+# Default logical sector size for modern UFS (4096 B); set 512 for eMMC
+default_sector_bytes   = 4096
+# Partition start alignment (1 MiB)
+alignment_bytes        = 1048576
+
+[fastboot_sparse]
+# Android Sparse Image (0xED26FF3A) block size — 4096 matches UFS & LK fastboot
+sparse_block_bytes     = 4096
+# Safe LK fastboot max-download-size chunk limit (128 MiB default; auto-detected from getvar)
+default_max_chunk_mib  = 128
+# Write Backup GPT at the end of the offline staging disk; full-userdata expansion happens on first boot
+auto_extend_first_boot = true
+
+[test_mode]
+# Custom / community ARM64 drivers are test-signed -> enable target-only Test Mode by default
+enable_testsigning     = true
+# Only enable nointegritychecks if the user explicitly passes --allow-unsigned
+allow_unsigned         = false
+# Disable HVCI (Memory Integrity) in target offline SYSTEM hive so Windows 11 24H2 loads test-signed drivers
+disable_target_hvci    = true
+# Automatically extract public .cer certificates (NEVER private .pfx keys) and inject into target SOFTWARE hive
+inject_offline_certs   = true
+# Disable WinRE boot loop during initial bring-up
+disable_recovery_boot  = true
+
+[safety]
+# Partitions that SAN_I_Tools will NEVER allow writing or formatting
+protected_partitions = [
+    "preloader", "preloader_a", "preloader_b",
+    "lk", "lk_a", "lk_b",
+    "vendor_boot", "vendor_boot_a", "vendor_boot_b",
+    "super", "dtbo", "dtbo_a", "dtbo_b",
+    "nvram", "nvdata", "nvcfg", "proinfo", "persist",
+    "protect1", "protect2", "otp", "flashinfo", "seccfg",
+    "efuse", "sec1", "md1img", "md1img_a", "md1img_b",
+    "scp1", "scp2", "sspm_1", "sspm_2", "gz1", "gz2",
+    "tee1", "tee2", "vbmeta", "vbmeta_a", "vbmeta_b",
+]
