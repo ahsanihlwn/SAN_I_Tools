@@ -192,64 +192,57 @@ try {
     Write-Host ("      Target Disk #{0}: {1} | Size={2:N2} GiB | LogicalSector={3} B | Bus={4}" -f `
         $disk.Number, $disk.FriendlyName, ($disk.Size / 1GB), $disk.LogicalSectorSize, $disk.BusType)
 
-    # 2. Clean & Create Nested GPT (ESP FAT32 + MSR + Windows NTFS [+ optional Data NTFS])
+    # 2. Clean & Create Nested GPT (ESP FAT32 + MSR + Windows NTFS [+ optional Data NTFS]) via diskpart
+    #    Using diskpart avoids Windows 11 StorageWMI bugs on 4Kn VHDX (duplicate MSR / Format-Volume Error 5 / ESP letter).
     Write-Host "[2/8] Creating Nested GPT layout (ESP=${EspSizeMiB}MiB FAT32, MSR=${MsrSizeMiB}MiB, Windows NTFS)..." -ForegroundColor Cyan
-    if ($disk.IsOffline) { Set-Disk -Number $TargetDiskNumber -IsOffline $false }
-    if ($disk.IsReadOnly) { Set-Disk -Number $TargetDiskNumber -IsReadOnly $false }
-
-    if ($disk.PartitionStyle -ne "RAW") {
-        Clear-Disk -Number $TargetDiskNumber -RemoveData -RemoveOEM -Confirm:$false
-        Update-Disk -Number $TargetDiskNumber
-    }
-    Initialize-Disk -Number $TargetDiskNumber -PartitionStyle GPT
-    Update-Disk -Number $TargetDiskNumber
-    $disk = Get-Disk -Number $TargetDiskNumber
-    if ($disk.PartitionStyle -ne "GPT") {
-        throw "Failed to initialize Disk #$TargetDiskNumber as GPT (actual PartitionStyle=$($disk.PartitionStyle))."
-    }
-
     $espLetter = Find-FreeDriveLetter
     $winLetter = Find-FreeDriveLetter -Exclude @($espLetter)
 
-    $espPart = New-Partition -DiskNumber $TargetDiskNumber -Size ($EspSizeMiB * 1MB) -GptType "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
-    Format-Volume -Partition $espPart -FileSystem FAT32 -NewFileSystemLabel "SAN_ESP" -Confirm:$false | Out-Null
-
-    # Assign temporary drive letter to ESP via diskpart (New-Partition -DriveLetter rejects ESP GUID on Windows 11)
-    $dpAssign = Join-Path $env:TEMP ("san_esp_assign_" + [guid]::NewGuid().ToString("N") + ".txt")
-    @(
-        "select disk $TargetDiskNumber",
-        "select partition $($espPart.PartitionNumber)",
-        "assign letter=$espLetter"
-    ) | Set-Content -LiteralPath $dpAssign -Encoding ASCII
-    try {
-        Invoke-Checked "diskpart.exe" @("/s", $dpAssign)
-    } finally {
-        Remove-Item -LiteralPath $dpAssign -Force -ErrorAction SilentlyContinue
-    }
-    Start-Sleep -Milliseconds 400
-
+    $dpLines = New-Object System.Collections.Generic.List[string]
+    $dpLines.Add("select disk $TargetDiskNumber")
+    $dpLines.Add("attributes disk clear readonly noerr")
+    $dpLines.Add("online disk noerr")
+    $dpLines.Add("clean")
+    $dpLines.Add("convert gpt")
+    $dpLines.Add("create partition efi size=$EspSizeMiB")
+    $dpLines.Add("format quick fs=fat32 label=`"SAN_ESP`"")
+    $dpLines.Add("assign letter=$espLetter")
     if ($MsrSizeMiB -gt 0) {
-        New-Partition -DiskNumber $TargetDiskNumber -Size ($MsrSizeMiB * 1MB) -GptType "{e3c9e316-0b5c-4db8-817d-f92df00215ae}" | Out-Null
+        $dpLines.Add("create partition msr size=$MsrSizeMiB")
     }
-
     if ($DataSizeGiB -gt 0) {
         $dataLetter = Find-FreeDriveLetter -Exclude @($espLetter, $winLetter)
-        $remainingBytes = (Get-Disk -Number $TargetDiskNumber).LargestFreeExtent
-        $winBytes = $remainingBytes - ($DataSizeGiB * 1GB)
-        if ($winBytes -lt 10GB) {
+        $totalMiB = [math]::Floor($disk.Size / 1MB)
+        $dataMiB = $DataSizeGiB * 1024
+        $winMiB = $totalMiB - $EspSizeMiB - $MsrSizeMiB - $dataMiB - 32
+        if ($winMiB -lt 10240) {
             throw "Insufficient disk space for Windows + ${DataSizeGiB} GiB Data partition."
         }
-        $winPart = New-Partition -DiskNumber $TargetDiskNumber -Size $winBytes -DriveLetter $winLetter
-        Format-Volume -Partition $winPart -FileSystem NTFS -NewFileSystemLabel "SAN_Windows" -Confirm:$false | Out-Null
-        $dataPart = New-Partition -DiskNumber $TargetDiskNumber -UseMaximumSize -DriveLetter $dataLetter
-        Format-Volume -Partition $dataPart -FileSystem NTFS -NewFileSystemLabel "SAN_Data" -Confirm:$false | Out-Null
+        $dpLines.Add("create partition primary size=$winMiB")
+        $dpLines.Add("format quick fs=ntfs label=`"SAN_Windows`"")
+        $dpLines.Add("assign letter=$winLetter")
+        $dpLines.Add("create partition primary")
+        $dpLines.Add("format quick fs=ntfs label=`"SAN_Data`"")
+        $dpLines.Add("assign letter=$dataLetter")
     } else {
-        $winPart = New-Partition -DiskNumber $TargetDiskNumber -UseMaximumSize -DriveLetter $winLetter
-        Format-Volume -Partition $winPart -FileSystem NTFS -NewFileSystemLabel "SAN_Windows" -Confirm:$false | Out-Null
+        $dpLines.Add("create partition primary")
+        $dpLines.Add("format quick fs=ntfs label=`"SAN_Windows`"")
+        $dpLines.Add("assign letter=$winLetter")
     }
+
+    $dpScript = Join-Path $env:TEMP ("san_gpt_" + [guid]::NewGuid().ToString("N") + ".txt")
+    $dpLines | Set-Content -LiteralPath $dpScript -Encoding ASCII
+    try {
+        Invoke-Checked "diskpart.exe" @("/s", $dpScript)
+    } finally {
+        Remove-Item -LiteralPath $dpScript -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 600
 
     $espRoot = "${espLetter}:"
     $winRoot = "${winLetter}:"
+    if (-not (Test-Path -LiteralPath "$espRoot\")) { throw "Formatted ESP volume not accessible at $espRoot\" }
+    if (-not (Test-Path -LiteralPath "$winRoot\")) { throw "Formatted Windows volume not accessible at $winRoot\" }
 
     # 3. Mount Windows 11 ARM64 ISO READ-ONLY (never touches source ISO)
     Write-Host "[3/8] Mounting Windows ISO Read-Only: $WindowsIso" -ForegroundColor Cyan
