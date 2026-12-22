@@ -16,6 +16,8 @@ Why this exists:
 """
 from __future__ import annotations
 
+import ctypes
+import os
 from pathlib import Path
 import struct
 import uuid
@@ -202,6 +204,89 @@ def create_fixed_vhdx(
     }
 
 
+def _create_dynamic_vhdx_win32(
+    output_path: Path,
+    virtual_size_bytes: int,
+    block_size: int,
+    logical_sector_size: int,
+    physical_sector_size: int,
+) -> bool:
+    """Create a 100% Microsoft-native Dynamic VHDX via built-in virtdisk.dll (no Hyper-V required)."""
+    if os.name != "nt":
+        return False
+    from ctypes import wintypes
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class _VIRTUAL_STORAGE_TYPE(ctypes.Structure):
+        _fields_ = [("DeviceId", wintypes.ULONG), ("VendorId", _GUID)]
+
+    class _CREATE_V2(ctypes.Structure):
+        _fields_ = [
+            ("UniqueId", _GUID),
+            ("MaximumSize", ctypes.c_ulonglong),
+            ("BlockSizeInBytes", wintypes.ULONG),
+            ("SectorSizeInBytes", wintypes.ULONG),
+            ("PhysicalSectorSizeInBytes", wintypes.ULONG),
+            ("ParentPath", wintypes.LPCWSTR),
+            ("SourcePath", wintypes.LPCWSTR),
+            ("OpenFlags", wintypes.ULONG),
+            ("ParentVirtualStorageType", _VIRTUAL_STORAGE_TYPE),
+            ("SourceVirtualStorageType", _VIRTUAL_STORAGE_TYPE),
+            ("ResiliencyGuid", _GUID),
+        ]
+
+    class _CREATE_PARAMS(ctypes.Structure):
+        _fields_ = [("Version", wintypes.ULONG), ("Version2", _CREATE_V2)]
+
+    try:
+        virtdisk = ctypes.WinDLL("virtdisk.dll")
+    except OSError:
+        return False
+
+    ms_vendor = _GUID(
+        0xEC984AEC,
+        0xA0F9,
+        0x47E9,
+        (ctypes.c_ubyte * 8)(0x90, 0x1F, 0x71, 0x41, 0x5A, 0x66, 0x34, 0x5B),
+    )
+    vst = _VIRTUAL_STORAGE_TYPE(3, ms_vendor)  # VIRTUAL_STORAGE_TYPE_DEVICE_VHDX = 3
+
+    params = _CREATE_PARAMS()
+    params.Version = 2
+    params.Version2.MaximumSize = virtual_size_bytes
+    params.Version2.BlockSizeInBytes = block_size
+    params.Version2.SectorSizeInBytes = logical_sector_size
+    params.Version2.PhysicalSectorSizeInBytes = physical_sector_size
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.exists():
+        output_path.unlink()
+
+    handle = wintypes.HANDLE()
+    rc = virtdisk.CreateVirtualDisk(
+        ctypes.byref(vst),
+        str(output_path),
+        0,  # VIRTUAL_DISK_ACCESS_NONE (valid with CREATE_VIRTUAL_DISK_VERSION_2)
+        None,
+        0,  # CREATE_VIRTUAL_DISK_FLAG_NONE = Dynamic
+        0,
+        ctypes.byref(params),
+        None,
+        ctypes.byref(handle),
+    )
+    if rc != 0:
+        raise OSError(f"virtdisk.dll CreateVirtualDisk failed with Win32 error 0x{rc:08x}")
+    ctypes.windll.kernel32.CloseHandle(handle)
+    return True
+
+
 def create_dynamic_vhdx(
     output_path: Path,
     virtual_size_bytes: int,
@@ -211,8 +296,8 @@ def create_dynamic_vhdx(
 ) -> dict:
     """
     Create a valid Dynamic VHDX v1 disk file (4 MiB initial size on disk!).
-    Avoids multi-minute NTFS zero-filling on HDDs when initializing GPT / writing
-    Backup GPT at the end of a 28+ GiB virtual disk.
+    On Windows, uses built-in virtdisk.dll CreateVirtualDisk (zero Hyper-V needed)
+    for 100% native vhdmp.sys compatibility; falls back to pure Python on Linux/macOS.
     """
     if logical_sector_size not in (512, 4096):
         raise ValueError("logical_sector_size must be 512 or 4096")
@@ -222,6 +307,21 @@ def create_dynamic_vhdx(
     block_size = 32 * 1024 * 1024 if virtual_size_bytes > 200 * 1024 ** 3 else 2 * 1024 * 1024
     if virtual_size_bytes <= 0 or (virtual_size_bytes % block_size) != 0:
         raise ValueError(f"virtual_size_bytes must be a positive multiple of {block_size} bytes")
+
+    if _create_dynamic_vhdx_win32(
+        output_path, virtual_size_bytes, block_size, logical_sector_size, physical_sector_size
+    ):
+        info = inspect_vhdx(output_path)
+        return {
+            "vhdx_path": str(output_path),
+            "virtual_size_bytes": info["virtual_size_bytes"],
+            "logical_sector_size": info["logical_sector_size"],
+            "physical_sector_size": info["physical_sector_size"],
+            "block_size": info["block_size"],
+            "is_dynamic": True,
+            "payload_offset": info["payload_offset"],
+            "backend": "win32_virtdisk",
+        }
 
     num_blocks = virtual_size_bytes // block_size
     chunk_ratio = ((1 << 23) * logical_sector_size) // block_size
