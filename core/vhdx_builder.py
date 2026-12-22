@@ -250,6 +250,19 @@ def _create_dynamic_vhdx_win32(
     except OSError:
         return False
 
+    virtdisk.CreateVirtualDisk.argtypes = [
+        ctypes.POINTER(_VIRTUAL_STORAGE_TYPE),
+        wintypes.LPCWSTR,
+        wintypes.ULONG,
+        wintypes.LPVOID,
+        wintypes.ULONG,
+        wintypes.ULONG,
+        ctypes.POINTER(_CREATE_PARAMS),
+        wintypes.LPVOID,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    virtdisk.CreateVirtualDisk.restype = wintypes.DWORD
+
     ms_vendor = _GUID(
         0xEC984AEC,
         0xA0F9,
@@ -258,33 +271,55 @@ def _create_dynamic_vhdx_win32(
     )
     vst = _VIRTUAL_STORAGE_TYPE(3, ms_vendor)  # VIRTUAL_STORAGE_TYPE_DEVICE_VHDX = 3
 
-    params = _CREATE_PARAMS()
-    params.Version = 2
-    params.Version2.MaximumSize = virtual_size_bytes
-    params.Version2.BlockSizeInBytes = block_size
-    params.Version2.SectorSizeInBytes = logical_sector_size
-    params.Version2.PhysicalSectorSizeInBytes = physical_sector_size
-
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
         output_path.unlink()
 
-    handle = wintypes.HANDLE()
-    rc = virtdisk.CreateVirtualDisk(
-        ctypes.byref(vst),
-        str(output_path),
-        0,  # VIRTUAL_DISK_ACCESS_NONE (valid with CREATE_VIRTUAL_DISK_VERSION_2)
-        None,
-        0,  # CREATE_VIRTUAL_DISK_FLAG_NONE = Dynamic
-        0,
-        ctypes.byref(params),
-        None,
-        ctypes.byref(handle),
-    )
-    if rc != 0:
-        raise OSError(f"virtdisk.dll CreateVirtualDisk failed with Win32 error 0x{rc:08x}")
-    ctypes.windll.kernel32.CloseHandle(handle)
-    return True
+    import time
+
+    last_rc = 0
+    for attempt in range(4):
+        uid = uuid.uuid4()
+        params = _CREATE_PARAMS()
+        params.Version = 2
+        params.Version2.UniqueId = _GUID(
+            uid.fields[0],
+            uid.fields[1],
+            uid.fields[2],
+            (ctypes.c_ubyte * 8)(*uid.bytes[8:16]),
+        )
+        params.Version2.MaximumSize = virtual_size_bytes
+        params.Version2.BlockSizeInBytes = block_size
+        params.Version2.SectorSizeInBytes = logical_sector_size
+        params.Version2.PhysicalSectorSizeInBytes = physical_sector_size
+
+        handle = wintypes.HANDLE()
+        rc = virtdisk.CreateVirtualDisk(
+            ctypes.byref(vst),
+            str(output_path),
+            0,  # VIRTUAL_DISK_ACCESS_NONE (valid with CREATE_VIRTUAL_DISK_VERSION_2)
+            None,
+            0,  # CREATE_VIRTUAL_DISK_FLAG_NONE = Dynamic
+            0,
+            ctypes.byref(params),
+            None,
+            ctypes.byref(handle),
+        )
+        if rc == 0:
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        last_rc = rc
+        if output_path.exists():
+            try:
+                output_path.unlink()
+            except OSError:
+                pass
+        # Retry transient vhdmp cold-start / ERROR_NOT_FOUND (0x490)
+        if rc == 0x490 and attempt < 3:
+            time.sleep(0.5)
+            continue
+        break
+    raise OSError(f"virtdisk.dll CreateVirtualDisk failed with Win32 error 0x{last_rc:08x}")
 
 
 def create_dynamic_vhdx(
