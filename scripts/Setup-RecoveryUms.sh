@@ -36,14 +36,29 @@ if [ ! -d "$GADGET_ROOT" ]; then
     exit 1
 fi
 
-UDC_NAME="$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)"
+ACTIVE_UDC="$(cat "$GADGET_ROOT/UDC" 2>/dev/null || true)"
+if [ -n "$ACTIVE_UDC" ]; then
+    UDC_NAME="$ACTIVE_UDC"
+else
+    UDC_NAME="$(ls /sys/class/udc 2>/dev/null | grep -v '^dummy_udc' | head -n 1 || true)"
+    [ -n "$UDC_NAME" ] || UDC_NAME="$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)"
+fi
+
+if [ -d "$GADGET_ROOT/functions/mass_storage.usb0" ]; then
+    UMS_FUNC="mass_storage.usb0"
+else
+    UMS_FUNC="mass_storage.0"
+fi
+CFG_DIR="$GADGET_ROOT/configs/b.1"
+UMS_LINK="$CFG_DIR/f_san_ums"
 
 case "$ACTION" in
     status)
         echo "Gadget root : $GADGET_ROOT"
         echo "UDC         : ${UDC_NAME:-NONE}"
+        echo "UMS Func    : $UMS_FUNC"
         echo "Userdata    : ${USERDATA_BLK:-NOT_FOUND}"
-        echo "Active UDC  : $(cat "$GADGET_ROOT/UDC" 2>/dev/null || true)"
+        echo "Active UDC  : ${ACTIVE_UDC:-NONE}"
         ;;
     start)
         if [ -z "$USERDATA_BLK" ]; then
@@ -60,27 +75,28 @@ case "$ACTION" in
         # Unmount /data cleanly if recovery auto-mounted it
         umount /data 2>/dev/null || true
         umount /sdcard 2>/dev/null || true
+        sync
 
-        # Detach current gadget, attach mass_storage.0 strictly pointing at userdata
+        # Preserve existing ADB function (f1 -> ffs.adb) and add composite mass_storage
         echo "" > "$GADGET_ROOT/UDC"
-        mkdir -p "$GADGET_ROOT/functions/mass_storage.0/lun.0"
-        echo 0 > "$GADGET_ROOT/functions/mass_storage.0/lun.0/ro"
-        echo 1 > "$GADGET_ROOT/functions/mass_storage.0/lun.0/removable"
-        echo "$USERDATA_BLK" > "$GADGET_ROOT/functions/mass_storage.0/lun.0/file"
+        mkdir -p "$GADGET_ROOT/functions/$UMS_FUNC/lun.0"
+        echo 0 > "$GADGET_ROOT/functions/$UMS_FUNC/lun.0/ro"
+        echo 1 > "$GADGET_ROOT/functions/$UMS_FUNC/lun.0/removable"
+        echo "$USERDATA_BLK" > "$GADGET_ROOT/functions/$UMS_FUNC/lun.0/file"
 
-        CFG_DIR="$GADGET_ROOT/configs/b.1"
-        if [ ! -e "$CFG_DIR/mass_storage.0" ]; then
-            ln -s "$GADGET_ROOT/functions/mass_storage.0" "$CFG_DIR/mass_storage.0"
+        if [ ! -e "$UMS_LINK" ]; then
+            ln -s "$GADGET_ROOT/functions/$UMS_FUNC" "$UMS_LINK"
         fi
         echo "$UDC_NAME" > "$GADGET_ROOT/UDC"
-        echo "[OK] SAN I Recovery Virtual Disk ACTIVE (ONLY userdata: $USERDATA_BLK)"
+        echo "[OK] SAN I Recovery Virtual Disk ACTIVE (ONLY userdata: $USERDATA_BLK on $UDC_NAME)"
         ;;
     stop)
+        sync
         echo "" > "$GADGET_ROOT/UDC"
-        if [ -e "$GADGET_ROOT/functions/mass_storage.0/lun.0/file" ]; then
-            echo "" > "$GADGET_ROOT/functions/mass_storage.0/lun.0/file"
+        if [ -e "$GADGET_ROOT/functions/$UMS_FUNC/lun.0/file" ]; then
+            echo "" > "$GADGET_ROOT/functions/$UMS_FUNC/lun.0/file"
         fi
-        rm -f "$GADGET_ROOT/configs/b.1/mass_storage.0" 2>/dev/null || true
+        rm -f "$UMS_LINK" "$CFG_DIR/mass_storage.0" 2>/dev/null || true
         [ -n "$UDC_NAME" ] && echo "$UDC_NAME" > "$GADGET_ROOT/UDC"
         echo "[OK] SAN I Recovery Virtual Disk stopped."
         ;;
