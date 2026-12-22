@@ -132,17 +132,31 @@ def resolve_board_bundle(
     bi = cfg.merged["boot_image"]
     rev = str(cfg.merged.get("build", {}).get("revision", "051"))
 
-    # Resolve driver root: prefer explicit FINAL_DRIVER/<board_sub> if winpe_meta points inside FINAL_DRIVER
+    # Resolve driver root robustly whether SAN_I_Tools is cloned inside or outside workspace
     final_rel = str(
         cfg.winpe_meta.get("driver_root_rel")
         or cfg.winpe_meta.get("final_driver_rel", "")
     ).strip()
-    if final_rel:
-        rel_parts = Path(final_rel).parts
-        if rel_parts and rel_parts[0].lower() == "final_driver":
+    rel_parts = Path(final_rel).parts if final_rel else ()
+    if final_driver_dir is not None:
+        # User passed --drivers-dir explicitly: accept either the board root itself
+        # (e.g. FINAL_DRIVER/P13001L) or the parent root (e.g. FINAL_DRIVER).
+        first_src = cfg.winpe_drivers[0].source if cfg.winpe_drivers else ""
+        if first_src and (drv_root / first_src).is_dir():
+            board_drv_root = drv_root
+        elif rel_parts and rel_parts[0].lower() == "final_driver" and drv_root.joinpath(*rel_parts[1:]).is_dir():
             board_drv_root = drv_root.joinpath(*rel_parts[1:])
         else:
-            board_drv_root = (ws_root / final_rel).resolve()
+            board_drv_root = drv_root
+    elif final_rel:
+        candidates = [
+            (ws_root / final_rel).resolve(),
+            (san_dir.parent / final_rel).resolve(),
+        ]
+        if rel_parts and rel_parts[0].lower() == "final_driver":
+            candidates.append((TOOLS_ROOT / str(p_cfg.get("final_driver_dir", "../FINAL_DRIVER"))).resolve().joinpath(*rel_parts[1:]))
+            candidates.append(drv_root.joinpath(*rel_parts[1:]))
+        board_drv_root = next((c for c in candidates if c.is_dir()), candidates[0])
     else:
         board_drv_root = drv_root
 
