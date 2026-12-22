@@ -186,7 +186,16 @@ def resolve_board_bundle(
 
     boot_img_name = str(bi.get("output_name", f"boot-SAN-I-{b['codename']}.img"))
     cand_boot = san_dir / "out" / str(b["codename"]) / rev / boot_img_name
-    boot_candidate = cand_boot if cand_boot.is_file() else None
+    if cand_boot.is_file():
+        boot_candidate = cand_boot
+    else:
+        board_out = san_dir / "out" / str(b["codename"])
+        found = sorted(
+            (p for p in board_out.glob(f"*/{boot_img_name}") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        ) if board_out.is_dir() else []
+        boot_candidate = found[0] if found else None
 
     default_sector = int(defaults.get("partitioning", {}).get("default_sector_bytes", 4096))
     sector_bytes = sector_bytes_override if sector_bytes_override is not None else _infer_sector_bytes(cfg.merged, default_sector)

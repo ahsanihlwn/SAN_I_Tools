@@ -19,8 +19,9 @@ msr_mib                = 16
 # 0 = allocate all remaining userdata space to Windows (C:)
 data_partition_gib     = 0
 # Offline Fixed VHDX staging size for Fastboot Sparse (.simg) mode
-# On first boot, SetupComplete / SanFirstBoot automatically extends C: to fill userdata.
-fastboot_vhdx_gib      = 16
+# 28 GiB comfortably fits modern 7-8 GiB Windows 11 ARM64 install.wim (26100/26300+) + drivers.
+# Empty blocks are skipped by Android Sparse (.simg), and first-boot extends C: to fill userdata.
+fastboot_vhdx_gib      = 28
 # Default logical sector size for modern UFS (4096 B); set 512 for eMMC
 default_sector_bytes   = 4096
 # Partition start alignment (1 MiB)
