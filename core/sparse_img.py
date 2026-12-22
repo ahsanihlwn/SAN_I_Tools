@@ -214,6 +214,205 @@ def raw_to_sparse(
     }
 
 
+def vhdx_to_sparse(
+    vhdx_path: Path,
+    output_path: Path,
+    *,
+    block_size: int = 4096,
+    treat_zero_as_dont_care: bool = True,
+    max_raw_chunk_blocks: int = 16384,  # 64 MiB per RAW chunk at 4 KiB blocks
+) -> dict:
+    """
+    Convert a Fixed OR Dynamic VHDX v1 directly into an Android Sparse `.simg` by
+    walking its Block Allocation Table (BAT). Unallocated BAT entries become instant
+    CHUNK_TYPE_DONT_CARE without touching disk!
+    """
+    from core.vhdx_builder import inspect_vhdx
+
+    if block_size < 4096 or (block_size % 4096) != 0:
+        raise SparseImageError(f"block_size ({block_size}) must be a positive multiple of 4096")
+
+    vinfo = inspect_vhdx(vhdx_path)
+    if not vinfo["log_clean"]:
+        raise SparseImageError(
+            f"VHDX {vhdx_path} has an unflushed log (LogGuid != 0); dismount it cleanly before sparse conversion."
+        )
+
+    length = vinfo["virtual_size_bytes"]
+    vhdx_blk_sz = vinfo["block_size"]
+    if (vhdx_blk_sz % block_size) != 0 or (length % block_size) != 0:
+        raise SparseImageError("VHDX block/virtual size must be a multiple of sparse block_size")
+
+    total_blocks = length // block_size
+    if total_blocks > 0xFFFFFFFF:
+        raise SparseImageError("Input exceeds 32-bit Android sparse block count")
+
+    num_vhdx_blocks = vinfo["num_blocks"]
+    chunk_ratio = vinfo["chunk_ratio"]
+    blocks_per_vhdx_blk = vhdx_blk_sz // block_size
+    file_size = vhdx_path.stat().st_size
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    zero_block = b"\x00" * block_size
+    zero_vhdx_blk = b"\x00" * vhdx_blk_sz
+
+    total_chunks = 0
+    raw_blocks_written = 0
+    fill_blocks_written = 0
+    skip_blocks_written = 0
+    allocated_vhdx_blocks = 0
+
+    with vhdx_path.open("rb") as src, output_path.open("wb") as dst:
+        src.seek(vinfo["bat_offset"])
+        bat = src.read(vinfo["bat_length"])
+
+        dst.write(b"\x00" * SPARSE_HEADER_SIZE)
+
+        pending_kind: int | None = None
+        pending_blocks = 0
+        pending_fill_val = 0
+        pending_raw_buf = bytearray()
+
+        def flush_pending() -> None:
+            nonlocal pending_kind, pending_blocks, pending_fill_val
+            nonlocal total_chunks, raw_blocks_written, fill_blocks_written, skip_blocks_written
+            if pending_kind is None or pending_blocks == 0:
+                return
+            if pending_kind == CHUNK_TYPE_DONT_CARE:
+                dst.write(struct.pack("<HHII", CHUNK_TYPE_DONT_CARE, 0, pending_blocks, CHUNK_HEADER_SIZE))
+                skip_blocks_written += pending_blocks
+            elif pending_kind == CHUNK_TYPE_FILL:
+                dst.write(struct.pack("<HHIII", CHUNK_TYPE_FILL, 0, pending_blocks, CHUNK_HEADER_SIZE + 4, pending_fill_val))
+                fill_blocks_written += pending_blocks
+            elif pending_kind == CHUNK_TYPE_RAW:
+                total_sz = CHUNK_HEADER_SIZE + len(pending_raw_buf)
+                dst.write(struct.pack("<HHII", CHUNK_TYPE_RAW, 0, pending_blocks, total_sz))
+                dst.write(pending_raw_buf)
+                pending_raw_buf.clear()
+                raw_blocks_written += pending_blocks
+            total_chunks += 1
+            pending_kind = None
+            pending_blocks = 0
+
+        progress_step = max(1, (4 * 1024 * 1024 * 1024) // vhdx_blk_sz)
+        next_progress = progress_step
+
+        for vb_idx in range(num_vhdx_blocks):
+            bat_idx = vb_idx + (vb_idx // chunk_ratio)
+            if (bat_idx + 1) * 8 > len(bat):
+                raise SparseImageError(f"VHDX BAT truncated at block {vb_idx} (bat_idx={bat_idx})")
+            entry = struct.unpack_from("<Q", bat, bat_idx * 8)[0]
+            state = entry & 0x7
+            file_off = entry & ~0xFFFFF
+
+            if state != 6:  # PAYLOAD_BLOCK_NOT_PRESENT / ZERO / UNMAPPED
+                kind = CHUNK_TYPE_DONT_CARE if treat_zero_as_dont_care else CHUNK_TYPE_FILL
+                if kind == CHUNK_TYPE_DONT_CARE:
+                    if pending_kind != CHUNK_TYPE_DONT_CARE:
+                        flush_pending()
+                        pending_kind = CHUNK_TYPE_DONT_CARE
+                    pending_blocks += blocks_per_vhdx_blk
+                else:
+                    if pending_kind != CHUNK_TYPE_FILL or pending_fill_val != 0:
+                        flush_pending()
+                        pending_kind = CHUNK_TYPE_FILL
+                        pending_fill_val = 0
+                    pending_blocks += blocks_per_vhdx_blk
+            else:
+                if file_off < VHDX_PAYLOAD_OFFSET_MIN or (file_off + vhdx_blk_sz) > file_size:
+                    raise SparseImageError(
+                        f"VHDX BAT entry {vb_idx} points out of bounds (file_off=0x{file_off:x}, file_size=0x{file_size:x})"
+                    )
+                allocated_vhdx_blocks += 1
+                src.seek(file_off)
+                buf = src.read(vhdx_blk_sz)
+                if len(buf) != vhdx_blk_sz:
+                    raise SparseImageError(f"Unexpected EOF reading VHDX block {vb_idx}")
+
+                if treat_zero_as_dont_care and buf == zero_vhdx_blk:
+                    if pending_kind != CHUNK_TYPE_DONT_CARE:
+                        flush_pending()
+                        pending_kind = CHUNK_TYPE_DONT_CARE
+                    pending_blocks += blocks_per_vhdx_blk
+                else:
+                    for i in range(blocks_per_vhdx_blk):
+                        blk = buf[i * block_size : (i + 1) * block_size]
+                        if blk == zero_block:
+                            kind = CHUNK_TYPE_DONT_CARE if treat_zero_as_dont_care else CHUNK_TYPE_FILL
+                            fill_v = 0
+                        else:
+                            u32 = _is_uniform_u32(blk)
+                            if u32 is not None:
+                                kind = CHUNK_TYPE_FILL
+                                fill_v = u32
+                            else:
+                                kind = CHUNK_TYPE_RAW
+                                fill_v = 0
+
+                        if kind == CHUNK_TYPE_DONT_CARE:
+                            if pending_kind != CHUNK_TYPE_DONT_CARE:
+                                flush_pending()
+                                pending_kind = CHUNK_TYPE_DONT_CARE
+                            pending_blocks += 1
+                        elif kind == CHUNK_TYPE_FILL:
+                            if pending_kind != CHUNK_TYPE_FILL or pending_fill_val != fill_v:
+                                flush_pending()
+                                pending_kind = CHUNK_TYPE_FILL
+                                pending_fill_val = fill_v
+                            pending_blocks += 1
+                        else:
+                            if pending_kind != CHUNK_TYPE_RAW or pending_blocks >= max_raw_chunk_blocks:
+                                flush_pending()
+                                pending_kind = CHUNK_TYPE_RAW
+                            pending_raw_buf.extend(blk)
+                            pending_blocks += 1
+
+            if (vb_idx + 1) >= next_progress:
+                print(
+                    f"      ... sparse progress: {((vb_idx + 1) * vhdx_blk_sz) / (1024**3):.1f} / "
+                    f"{length / (1024**3):.1f} GiB (allocated={allocated_vhdx_blocks}/{vb_idx + 1} blocks)",
+                    flush=True,
+                )
+                next_progress += progress_step
+
+        flush_pending()
+
+        dst.seek(0)
+        dst.write(
+            struct.pack(
+                "<IHHHHIIII",
+                SPARSE_HEADER_MAGIC,
+                SPARSE_MAJOR,
+                SPARSE_MINOR,
+                SPARSE_HEADER_SIZE,
+                CHUNK_HEADER_SIZE,
+                block_size,
+                total_blocks,
+                total_chunks,
+                0,
+            )
+        )
+
+    out_size = output_path.stat().st_size
+    return {
+        "output_path": str(output_path),
+        "logical_bytes": length,
+        "sparse_bytes": out_size,
+        "compression_ratio": round(out_size / length, 4),
+        "block_size": block_size,
+        "total_blocks": total_blocks,
+        "total_chunks": total_chunks,
+        "raw_blocks": raw_blocks_written,
+        "fill_blocks": fill_blocks_written,
+        "dont_care_blocks": skip_blocks_written,
+        "vhdx_allocated_blocks": allocated_vhdx_blocks,
+        "vhdx_total_blocks": num_vhdx_blocks,
+    }
+
+
+VHDX_PAYLOAD_OFFSET_MIN = 0x100000
+
+
 def verify_sparse_image(sparse_path: Path) -> dict:
     """Validate Android Sparse header and walk every chunk to confirm zero corruption."""
     fsize = sparse_path.stat().st_size

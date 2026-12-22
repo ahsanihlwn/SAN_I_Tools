@@ -38,9 +38,8 @@ from backends.virtual_disk import list_usb_virtual_disks, run_virtual_disk_deplo
 from core.backup_guard import assert_partition_writable, validate_android_boot_image
 from core.board_bridge import SanToolsError, resolve_board_bundle
 from core.gpt_builder import build_gpt_blocks, plan_nested_windows_gpt, verify_gpt_image
-from core.sparse_img import raw_to_sparse, verify_sparse_image
+from core.sparse_img import raw_to_sparse, verify_sparse_image, vhdx_to_sparse
 from core.testmode_policy import audit_driver_signatures, build_testmode_plan
-from core.vhdx_builder import VHDX_PAYLOAD_OFFSET, inspect_fixed_vhdx
 
 
 def _bundle_from_args(args: argparse.Namespace):
@@ -181,19 +180,10 @@ def cmd_deploy_fastboot(args: argparse.Namespace) -> int:
 
 def cmd_raw_to_sparse(args: argparse.Namespace) -> int:
     src = args.input
-    src_off = 0
-    src_len = None
     if src.suffix.lower() == ".vhdx":
-        vinfo = inspect_fixed_vhdx(src)
-        src_off = VHDX_PAYLOAD_OFFSET
-        src_len = vinfo["virtual_size_bytes"]
-    rep = raw_to_sparse(
-        src,
-        args.output,
-        block_size=args.block_size,
-        src_offset=src_off,
-        src_length=src_len,
-    )
+        rep = vhdx_to_sparse(src, args.output, block_size=args.block_size)
+    else:
+        rep = raw_to_sparse(src, args.output, block_size=args.block_size)
     ver = verify_sparse_image(args.output)
     print(json.dumps({"encoded": rep, "verified": ver}, indent=2))
     return 0

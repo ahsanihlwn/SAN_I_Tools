@@ -197,8 +197,16 @@ try {
     if ($disk.IsOffline) { Set-Disk -Number $TargetDiskNumber -IsOffline $false }
     if ($disk.IsReadOnly) { Set-Disk -Number $TargetDiskNumber -IsReadOnly $false }
 
-    Clear-Disk -Number $TargetDiskNumber -RemoveData -RemoveOEM -Confirm:$false -ErrorAction SilentlyContinue
-    Initialize-Disk -Number $TargetDiskNumber -PartitionStyle GPT -ErrorAction SilentlyContinue
+    if ($disk.PartitionStyle -ne "RAW") {
+        Clear-Disk -Number $TargetDiskNumber -RemoveData -RemoveOEM -Confirm:$false
+        Update-Disk -Number $TargetDiskNumber
+    }
+    Initialize-Disk -Number $TargetDiskNumber -PartitionStyle GPT
+    Update-Disk -Number $TargetDiskNumber
+    $disk = Get-Disk -Number $TargetDiskNumber
+    if ($disk.PartitionStyle -ne "GPT") {
+        throw "Failed to initialize Disk #$TargetDiskNumber as GPT (actual PartitionStyle=$($disk.PartitionStyle))."
+    }
 
     $espLetter = Find-FreeDriveLetter
     $winLetter = Find-FreeDriveLetter -Exclude @($espLetter)

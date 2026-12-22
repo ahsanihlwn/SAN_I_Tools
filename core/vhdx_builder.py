@@ -94,12 +94,15 @@ def _make_metadata_region(
     logical_sector_size: int,
     physical_sector_size: int,
     disk_guid: uuid.UUID,
+    *,
+    leave_blocks_allocated: bool = True,
 ) -> bytes:
     meta = bytearray(VHDX_REGION_LEN)
     meta[0:8] = b"metadata"
+    file_param_flags = 1 if leave_blocks_allocated else 0
     items: list[tuple[uuid.UUID, int, bytes]] = [
         # (ItemId, Flags, Payload) — Flags: IsUser=1, IsVirtualDisk=2, IsRequired=4
-        (GUID_META_FILE_PARAMS, 4, struct.pack("<II", block_size, 1)),  # LeaveBlocksAllocated=1 (Fixed)
+        (GUID_META_FILE_PARAMS, 4, struct.pack("<II", block_size, file_param_flags)),
         (GUID_META_VDISK_SIZE, 6, struct.pack("<Q", virtual_size)),
         (GUID_META_PAGE83, 6, disk_guid.bytes_le),
         (GUID_META_LOGICAL_SEC, 6, struct.pack("<I", logical_sector_size)),
@@ -199,23 +202,109 @@ def create_fixed_vhdx(
     }
 
 
-def inspect_fixed_vhdx(path: Path) -> dict:
-    """Validate signature, header CRC-32C, region table CRC-32C, and extract payload geometry."""
+def create_dynamic_vhdx(
+    output_path: Path,
+    virtual_size_bytes: int,
+    logical_sector_size: int = 4096,
+    physical_sector_size: int = 4096,
+    creator: str = "RennsProject SAN_I_Tools",
+) -> dict:
+    """
+    Create a valid Dynamic VHDX v1 disk file (4 MiB initial size on disk!).
+    Avoids multi-minute NTFS zero-filling on HDDs when initializing GPT / writing
+    Backup GPT at the end of a 28+ GiB virtual disk.
+    """
+    if logical_sector_size not in (512, 4096):
+        raise ValueError("logical_sector_size must be 512 or 4096")
+    if physical_sector_size not in (512, 4096) or physical_sector_size < logical_sector_size:
+        raise ValueError("physical_sector_size must be 512 or 4096 and >= logical_sector_size")
+
+    block_size = 32 * 1024 * 1024 if virtual_size_bytes > 200 * 1024 ** 3 else 2 * 1024 * 1024
+    if virtual_size_bytes <= 0 or (virtual_size_bytes % block_size) != 0:
+        raise ValueError(f"virtual_size_bytes must be a positive multiple of {block_size} bytes")
+
+    num_blocks = virtual_size_bytes // block_size
+    chunk_ratio = ((1 << 23) * logical_sector_size) // block_size
+    total_bat_entries = num_blocks + (num_blocks // chunk_ratio)
+    if total_bat_entries * 8 > VHDX_REGION_LEN:
+        raise ValueError(
+            f"Virtual disk ({virtual_size_bytes} B) exceeds 1 MiB BAT capacity at block_size={block_size}"
+        )
+
+    file_guid = uuid.uuid4()
+    data_guid = uuid.uuid4()
+    disk_guid = uuid.uuid4()
+
+    ident = bytearray(65536)
+    ident[0:8] = b"vhdxfile"
+    enc_creator = creator[:255].encode("utf-16-le")
+    ident[8 : 8 + len(enc_creator)] = enc_creator
+
+    h1 = _make_vhdx_header(1, file_guid, data_guid) + b"\x00" * (65536 - 4096)
+    h2 = _make_vhdx_header(2, file_guid, data_guid) + b"\x00" * (65536 - 4096)
+    rt = _make_region_table()
+    pad_to_meta = b"\x00" * (VHDX_META_OFFSET - 5 * 65536)
+    meta = _make_metadata_region(
+        virtual_size_bytes,
+        block_size,
+        logical_sector_size,
+        physical_sector_size,
+        disk_guid,
+        leave_blocks_allocated=False,
+    )
+    empty_bat = b"\x00" * VHDX_REGION_LEN
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("wb") as fh:
+        fh.write(ident)
+        fh.write(h1)
+        fh.write(h2)
+        fh.write(rt)
+        fh.write(rt)
+        fh.write(pad_to_meta)
+        fh.write(meta)
+        fh.write(empty_bat)
+        assert fh.tell() == VHDX_PAYLOAD_OFFSET
+
+    return {
+        "vhdx_path": str(output_path),
+        "virtual_size_bytes": virtual_size_bytes,
+        "logical_sector_size": logical_sector_size,
+        "physical_sector_size": physical_sector_size,
+        "block_size": block_size,
+        "is_dynamic": True,
+        "payload_offset": VHDX_PAYLOAD_OFFSET,
+        "disk_guid": str(disk_guid).upper(),
+    }
+
+
+def inspect_vhdx(path: Path) -> dict:
+    """Validate VHDX headers (CRC-32C + clean log), Region Table, Metadata, and BAT geometry."""
     with path.open("rb") as fh:
         ident = fh.read(65536)
         if ident[:8] != b"vhdxfile":
             raise ValueError(f"{path} is not a VHDX file")
-        h1 = fh.read(4096)
-        fh.seek(0x20000)
-        h2 = fh.read(4096)
-        for label, h in (("header1", h1), ("header2", h2)):
-            if h[:4] != b"head":
-                raise ValueError(f"Invalid {label} signature")
+
+        valid_headers: list[tuple[int, bytes]] = []
+        for off in (0x10000, 0x20000):
+            fh.seek(off)
+            h = fh.read(4096)
+            if len(h) != 4096 or h[:4] != b"head":
+                continue
             stored = struct.unpack_from("<I", h, 4)[0]
             chk = bytearray(h)
             struct.pack_into("<I", chk, 4, 0)
-            if crc32c(bytes(chk)) != stored:
-                raise ValueError(f"CRC-32C mismatch in {label}")
+            if crc32c(bytes(chk)) == stored:
+                seq = struct.unpack_from("<Q", h, 8)[0]
+                valid_headers.append((seq, h))
+
+        if not valid_headers:
+            raise ValueError("No valid VHDX header (CRC-32C mismatch in both header1 and header2)")
+        valid_headers.sort(key=lambda item: item[0], reverse=True)
+        active_seq, active_hdr = valid_headers[0]
+        log_guid = uuid.UUID(bytes_le=active_hdr[48:64])
+        log_clean = log_guid.int == 0
+
         fh.seek(0x30000)
         rt = fh.read(65536)
         if rt[:4] != b"regi":
@@ -226,8 +315,21 @@ def inspect_fixed_vhdx(path: Path) -> dict:
         if crc32c(bytes(rt_chk)) != rt_stored:
             raise ValueError("CRC-32C mismatch in region table")
 
-        fh.seek(VHDX_META_OFFSET)
-        meta = fh.read(131072)
+        entry_count = struct.unpack_from("<I", rt, 8)[0]
+        bat_offset = bat_length = meta_offset = meta_length = 0
+        for i in range(entry_count):
+            eoff = 16 + i * 32
+            gid = uuid.UUID(bytes_le=rt[eoff : eoff + 16])
+            foff, flen = struct.unpack_from("<QI", rt, eoff + 16)
+            if gid == GUID_BAT_REGION:
+                bat_offset, bat_length = foff, flen
+            elif gid == GUID_META_REGION:
+                meta_offset, meta_length = foff, flen
+        if not bat_offset or not meta_offset:
+            raise ValueError("VHDX region table missing BAT or Metadata region")
+
+        fh.seek(meta_offset)
+        meta = fh.read(min(meta_length, 262144))
         if meta[:8] != b"metadata":
             raise ValueError("Invalid metadata signature")
         count = struct.unpack_from("<H", meta, 10)[0]
@@ -246,8 +348,26 @@ def inspect_fixed_vhdx(path: Path) -> dict:
             elif gid == GUID_META_FILE_PARAMS:
                 parsed["block_size"], parsed["flags"] = struct.unpack("<II", val)
 
+    block_size = parsed["block_size"]
+    logical_sec = parsed["logical_sector_size"]
+    virtual_size = parsed["virtual_size_bytes"]
+    chunk_ratio = ((1 << 23) * logical_sec) // block_size
     return {
         "valid": True,
+        "active_sequence": active_seq,
+        "log_clean": log_clean,
+        "is_dynamic": (parsed["flags"] & 1) == 0,
         "payload_offset": VHDX_PAYLOAD_OFFSET,
+        "bat_offset": bat_offset,
+        "bat_length": bat_length,
+        "meta_offset": meta_offset,
+        "meta_length": meta_length,
+        "chunk_ratio": chunk_ratio,
+        "num_blocks": virtual_size // block_size,
         **parsed,
     }
+
+
+def inspect_fixed_vhdx(path: Path) -> dict:
+    """Backwards-compatible alias for inspect_vhdx()."""
+    return inspect_vhdx(path)

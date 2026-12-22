@@ -35,9 +35,16 @@ from core.backup_guard import (
 )
 from core.board_bridge import SanToolsError, load_defaults, resolve_board_bundle
 from core.gpt_builder import GptError, build_gpt_blocks, plan_nested_windows_gpt, verify_gpt_image
-from core.sparse_img import SparseImageError, raw_to_sparse, sparse_to_raw, verify_sparse_image
+from core.sparse_img import SparseImageError, raw_to_sparse, sparse_to_raw, verify_sparse_image, vhdx_to_sparse
 from core.testmode_policy import audit_driver_signatures, build_testmode_plan
-from core.vhdx_builder import VHDX_PAYLOAD_OFFSET, create_fixed_vhdx, inspect_fixed_vhdx
+from core.vhdx_builder import (
+    VHDX_BAT_OFFSET,
+    VHDX_PAYLOAD_OFFSET,
+    create_dynamic_vhdx,
+    create_fixed_vhdx,
+    inspect_fixed_vhdx,
+    inspect_vhdx,
+)
 
 
 class TestSanToolsCore(unittest.TestCase):
@@ -128,6 +135,55 @@ class TestSanToolsCore(unittest.TestCase):
             bad_simg.write_bytes(bytes(corrupt))
             with self.assertRaises(SparseImageError):
                 verify_sparse_image(bad_simg)
+
+    def test_dynamic_vhdx_bat_out_of_order_and_sparse_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            vhdx = tdir / "dyn_4kn.vhdx"
+            size = 8 * 1024 * 1024  # 4 blocks of 2 MiB
+            blk_sz = 2 * 1024 * 1024
+            create_dynamic_vhdx(vhdx, virtual_size_bytes=size, logical_sector_size=4096, physical_sector_size=4096)
+            # Initial Dynamic VHDX must be exactly 4 MiB (zero HDD pre-fill!)
+            self.assertEqual(vhdx.stat().st_size, VHDX_PAYLOAD_OFFSET)
+            info = inspect_vhdx(vhdx)
+            self.assertTrue(info["valid"] and info["is_dynamic"] and info["log_clean"])
+
+            # Simulate vhdmp.sys appending block 3 FIRST (at 4 MiB) and block 0 SECOND (at 6 MiB),
+            # leaving blocks 1 and 2 unallocated (BAT state=0).
+            blk0 = bytearray(blk_sz)
+            blk0[0:4096] = bytes((i * 17) & 0xFF for i in range(4096))
+            blk3 = bytearray(blk_sz)
+            blk3[-4096:] = struct.pack("<I", 0xDEADBEEF) * 1024
+
+            off_blk3 = VHDX_PAYLOAD_OFFSET
+            off_blk0 = VHDX_PAYLOAD_OFFSET + blk_sz
+            with vhdx.open("r+b") as fh:
+                fh.seek(off_blk3)
+                fh.write(blk3)
+                fh.seek(off_blk0)
+                fh.write(blk0)
+                # Patch BAT[3] and BAT[0] -> State=6 (PAYLOAD_BLOCK_FULLY_PRESENT)
+                fh.seek(VHDX_BAT_OFFSET + 3 * 8)
+                fh.write(struct.pack("<Q", (off_blk3 & ~0xFFFFF) | 6))
+                fh.seek(VHDX_BAT_OFFSET + 0 * 8)
+                fh.write(struct.pack("<Q", (off_blk0 & ~0xFFFFF) | 6))
+
+            simg = tdir / "dyn.simg"
+            enc = vhdx_to_sparse(vhdx, simg, block_size=4096)
+            self.assertEqual(enc["vhdx_allocated_blocks"], 2)
+            self.assertEqual(enc["vhdx_total_blocks"], 4)
+            self.assertEqual(enc["raw_blocks"], 1)
+            self.assertEqual(enc["fill_blocks"], 1)
+            self.assertTrue(verify_sparse_image(simg)["valid"])
+
+            # Expanded raw image must place blk0 at offset 0, zeros at blocks 1..2, and blk3 at offset 6 MiB!
+            expanded = tdir / "dyn_expanded.raw"
+            sparse_to_raw(simg, expanded)
+            raw = expanded.read_bytes()
+            self.assertEqual(len(raw), size)
+            self.assertEqual(raw[0:blk_sz], bytes(blk0))
+            self.assertEqual(raw[blk_sz : 3 * blk_sz], b"\x00" * (2 * blk_sz))
+            self.assertEqual(raw[3 * blk_sz : 4 * blk_sz], bytes(blk3))
 
     def test_safety_guard_blocks_protected_partitions_and_host_disks(self):
         defaults = load_defaults()

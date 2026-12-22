@@ -34,8 +34,8 @@ from core.backup_guard import (
 )
 from core.board_bridge import ResolvedBoardBundle, SanToolsError, TOOLS_ROOT
 from core.deploy_plan import build_deploy_plan, save_deploy_plan
-from core.sparse_img import raw_to_sparse, verify_sparse_image
-from core.vhdx_builder import VHDX_PAYLOAD_OFFSET, create_fixed_vhdx, inspect_fixed_vhdx
+from core.sparse_img import verify_sparse_image, vhdx_to_sparse
+from core.vhdx_builder import create_dynamic_vhdx, inspect_vhdx
 
 DEPLOY_PS1 = TOOLS_ROOT / "scripts" / "Invoke-SanWindowsDeploy.ps1"
 
@@ -124,7 +124,7 @@ def run_fastboot_sparse_deploy(
         transport="fastboot_sparse",
     )
 
-    vhdx_path = work_dir / f"san_win11_{bundle.codename}_{size_gib}g_{bundle.sector_bytes}b.vhdx"
+    vhdx_path = work_dir / f"san_win11_{bundle.codename}_{size_gib}g_{bundle.sector_bytes}b_dyn.vhdx"
     simg_path = work_dir / f"san_win11_{bundle.codename}_userdata.simg"
 
     if dry_run:
@@ -143,15 +143,20 @@ def run_fastboot_sparse_deploy(
     if not windows_iso.is_file():
         raise SanToolsError(f"Windows ISO not found: {windows_iso}")
 
-    # 1. Create Fixed VHDX matching exact target logical sector size (4096B for UFS, 512B for eMMC)
-    print(f"[FastbootSparse 1/4] Creating Fixed VHDX ({size_gib} GiB, logical={bundle.sector_bytes} B) -> {vhdx_path}")
-    create_fixed_vhdx(
+    # 1. Create Dynamic VHDX matching exact target logical sector size (4096B for UFS, 512B for eMMC)
+    #    Uses 4 MiB initial size so HDDs never stall zero-filling 28+ GiB during Initialize-Disk!
+    if vhdx_path.exists():
+        vhdx_path.unlink()
+    print(f"[FastbootSparse 1/4] Creating Dynamic VHDX ({size_gib} GiB, logical={bundle.sector_bytes} B) -> {vhdx_path}")
+    create_dynamic_vhdx(
         vhdx_path,
         virtual_size_bytes=disk_bytes,
         logical_sector_size=bundle.sector_bytes,
         physical_sector_size=max(bundle.sector_bytes, 4096),
     )
-    vinfo = inspect_fixed_vhdx(vhdx_path)
+    vinfo = inspect_vhdx(vhdx_path)
+    if not vinfo["is_dynamic"]:
+        raise SanToolsError(f"Dynamic VHDX verification failed for {vhdx_path}")
 
     # 2. Deploy Windows 11 ARM64 + FINAL_DRIVER + Test Mode + FirstBoot AutoExtend inside VHDX
     print("[FastbootSparse 2/4] Applying Windows 11 ARM64 + FINAL_DRIVER + Test Mode into offline VHDX...")
@@ -194,14 +199,12 @@ def run_fastboot_sparse_deploy(
         cmd.append("-AutoExtendFirstBoot")
     subprocess.run(cmd, check=True)
 
-    # 3. Convert contiguous Fixed VHDX payload directly into Android Sparse (.simg)
-    print(f"[FastbootSparse 3/4] Encoding Android Sparse Image ({sparse_blk} B blocks, zero-skip) -> {simg_path}")
-    sparse_rep = raw_to_sparse(
+    # 3. Convert Dynamic/Fixed VHDX via BAT directly into Android Sparse (.simg)
+    print(f"[FastbootSparse 3/4] Encoding Android Sparse Image ({sparse_blk} B blocks, BAT zero-skip) -> {simg_path}")
+    sparse_rep = vhdx_to_sparse(
         vhdx_path,
         simg_path,
         block_size=sparse_blk,
-        src_offset=VHDX_PAYLOAD_OFFSET,
-        src_length=vinfo["virtual_size_bytes"],
     )
     verify_sparse_image(simg_path)
     print(
