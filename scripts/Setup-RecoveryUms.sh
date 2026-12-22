@@ -54,16 +54,27 @@ UMS_LINK="$CFG_DIR/f_san_ums"
 
 case "$ACTION" in
     status)
+        SE_MODE="$(getenforce 2>/dev/null || echo UNKNOWN)"
         echo "Gadget root : $GADGET_ROOT"
         echo "UDC         : ${UDC_NAME:-NONE}"
         echo "UMS Func    : $UMS_FUNC"
         echo "Userdata    : ${USERDATA_BLK:-NOT_FOUND}"
         echo "Active UDC  : ${ACTIVE_UDC:-NONE}"
+        echo "SELinux     : $SE_MODE"
+        if [ "$SE_MODE" = "Enforcing" ]; then
+            echo "WARNING     : Stock Enforcing kernels deny f_mass_storage (u:r:kernel:s0) block_device access."
+            echo "              If PC sees CRC/bad-block errors, use a permissive recovery kernel or SAN_I_Tools deploy-fastboot."
+        fi
         ;;
     start)
         if [ -z "$USERDATA_BLK" ]; then
             echo "ERROR: Could not locate by-name/userdata block device!" >&2
             exit 1
+        fi
+        SE_MODE="$(getenforce 2>/dev/null || echo UNKNOWN)"
+        if [ "$SE_MODE" = "Enforcing" ]; then
+            echo "WARNING: SELinux is Enforcing. Stock Android user kernels reject kernel file-storage I/O on userdata (avc: denied)." >&2
+            echo "         If diskpart/Windows reports CRC/bad-block errors on the USB disk, use Transport 2 (deploy-fastboot) instead." >&2
         fi
         # Safety check: refuse exposing whole disk (sda/sdb/sdc/mmcblk0) directly!
         case "$USERDATA_BLK" in
