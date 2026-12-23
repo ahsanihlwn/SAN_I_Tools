@@ -457,6 +457,14 @@ try {
     $setupLines.Add("  certutil -addstore -f Root ""%%F"" >> C:\Windows\SAN_I\firstboot.log 2>&1")
     $setupLines.Add("  certutil -addstore -f TrustedPublisher ""%%F"" >> C:\Windows\SAN_I\firstboot.log 2>&1")
     $setupLines.Add(")")
+    $setupLines.Add("REM Disable Fast Startup & Hibernation so Shut Down performs clean S5 power-off instead of rebooting")
+    $setupLines.Add("powercfg /h off >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    $setupLines.Add("powercfg /change hibernate-timeout-ac 0 >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    $setupLines.Add("powercfg /change hibernate-timeout-dc 0 >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    $setupLines.Add("powercfg /setacvalueindex SCHEME_CURRENT SUB_BATTERY BATACTIONCRIT 3 >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    $setupLines.Add("powercfg /setdcvalueindex SCHEME_CURRENT SUB_BATTERY BATACTIONCRIT 3 >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    $setupLines.Add("powercfg /setactive SCHEME_CURRENT >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    $setupLines.Add("reg add ""HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power"" /v HiberbootEnabled /t REG_DWORD /d 0 /f >> C:\Windows\SAN_I\firstboot.log 2>&1")
     $setupLines.Add("set TASK_OK=1")
     if ($plan.PSObject.Properties["firmware_files"] -and $plan.firmware_files) {
         foreach ($fw in $plan.firmware_files) {
@@ -524,6 +532,65 @@ public static class SanRootDev {
 "@ | Set-Content -LiteralPath $pogoPs -Encoding ASCII
         $setupLines.Add("if exist C:\Windows\SAN_I\Tools\Ensure-SanPogoNode.ps1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Windows\SAN_I\Tools\Ensure-SanPogoNode.ps1 >> C:\Windows\SAN_I\firstboot.log 2>&1")
     }
+    # Stage default Landscape orientation helper (1920x1200 DMDO_270 matching Pogo dock bottom)
+    $landPs = Join-Path $WorkDir "Set-SanLandscape.ps1"
+    @"
+`$ErrorActionPreference = 'SilentlyContinue'
+`$marker = 'C:\Windows\SAN_I\landscape.done'
+if (Test-Path -LiteralPath `$marker) { exit 0 }
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SanDispOrient {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct DEVMODEW {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+    public ushort dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+    public uint dmFields;
+    public int dmPositionX, dmPositionY;
+    public uint dmDisplayOrientation, dmDisplayFixedOutput;
+    public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+    public ushort dmLogPixels;
+    public uint dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+    public uint dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2;
+    public uint dmPanningWidth, dmPanningHeight;
+  }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern bool EnumDisplaySettingsW(string lpszDeviceName, int iModeNum, ref DEVMODEW lpDevMode);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern int ChangeDisplaySettingsExW(string lpszDeviceName, ref DEVMODEW lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam);
+  public static int ApplyLandscape270() {
+    DEVMODEW dm = new DEVMODEW();
+    dm.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODEW));
+    if (!EnumDisplaySettingsW(null, -1, ref dm)) return -100;
+    if (dm.dmPelsWidth > dm.dmPelsHeight) return 0;
+    uint w = dm.dmPelsWidth, h = dm.dmPelsHeight;
+    dm.dmDisplayOrientation = 3; /* DMDO_270: Pogo dock at bottom, front camera at top */
+    dm.dmPelsWidth = h;
+    dm.dmPelsHeight = w;
+    dm.dmFields = 0x00000080u | 0x00080000u | 0x00100000u; /* ORIENTATION | PELSWIDTH | PELSHEIGHT */
+    return ChangeDisplaySettingsExW(null, ref dm, IntPtr.Zero, 0x00000001u | 0x00000008u, IntPtr.Zero); /* CDS_UPDATEREGISTRY | CDS_GLOBAL */
+  }
+}
+'@
+for (`$attempt = 0; `$attempt -lt 20; `$attempt++) {
+  `$gpu = Get-PnpDevice -Class Display -Status OK | Where-Object { `$_.InstanceId -like 'ACPI\SANI0062*' }
+  if (`$gpu) {
+    Start-Sleep -Seconds 4
+    `$rc = [SanDispOrient]::ApplyLandscape270()
+    if (`$rc -eq 0) {
+      'DONE' | Set-Content -LiteralPath `$marker -Encoding ASCII
+      exit 0
+    }
+  }
+  Start-Sleep -Seconds 2
+}
+"@ | Set-Content -LiteralPath $landPs -Encoding ASCII
+    $setupLines.Add("if exist C:\Windows\SAN_I\Tools\Set-SanLandscape.ps1 (")
+    $setupLines.Add("  reg add ""HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"" /v SAN_I_Landscape /t REG_SZ /d ""powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\Windows\SAN_I\Tools\Set-SanLandscape.ps1"" /f >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    $setupLines.Add("  start """" /b powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\Windows\SAN_I\Tools\Set-SanLandscape.ps1")
+    $setupLines.Add(")")
     $setupLines.Add("if ""%TASK_OK%""==""1"" echo DONE > C:\Windows\SAN_I\firstboot.done")
     $setupLines | Set-Content -LiteralPath $setupCompleteOut -Encoding ASCII
 
@@ -680,6 +747,9 @@ if exist "%INST_DRV%\SAN_I\san_offline_certs.reg" (
 )
 reg load HKLM\SAN_OFFLINE_SYS "%WIN_DRV%\Windows\System32\config\SYSTEM"
 reg add "HKLM\SAN_OFFLINE_SYS\ControlSet001\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" /v Enabled /t REG_DWORD /d 0 /f
+reg add "HKLM\SAN_OFFLINE_SYS\ControlSet001\Control\Session Manager\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f
+reg add "HKLM\SAN_OFFLINE_SYS\ControlSet001\Control\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f
+reg add "HKLM\SAN_OFFLINE_SYS\ControlSet001\Control\Power" /v HibernateEnabledDefault /t REG_DWORD /d 0 /f
 reg unload HKLM\SAN_OFFLINE_SYS
 
 mkdir "%WIN_DRV%\Windows\SAN_I\Certs" 2>nul
@@ -688,6 +758,7 @@ mkdir "%WIN_DRV%\Windows\Setup\Scripts" 2>nul
 if exist "%INST_DRV%\SAN_I\Certs\*.cer" copy /y "%INST_DRV%\SAN_I\Certs\*.cer" "%WIN_DRV%\Windows\SAN_I\Certs\" >nul 2>&1
 if exist "%INST_DRV%\SAN_I\SetupComplete.cmd" copy /y "%INST_DRV%\SAN_I\SetupComplete.cmd" "%WIN_DRV%\Windows\Setup\Scripts\SetupComplete.cmd" >nul 2>&1
 if exist "%INST_DRV%\SAN_I\Ensure-SanPogoNode.ps1" copy /y "%INST_DRV%\SAN_I\Ensure-SanPogoNode.ps1" "%WIN_DRV%\Windows\SAN_I\Tools\Ensure-SanPogoNode.ps1" >nul 2>&1
+if exist "%INST_DRV%\SAN_I\Set-SanLandscape.ps1" copy /y "%INST_DRV%\SAN_I\Set-SanLandscape.ps1" "%WIN_DRV%\Windows\SAN_I\Tools\Set-SanLandscape.ps1" >nul 2>&1
 if exist "%INST_DRV%\SAN_I\Unattend.xml" (
   mkdir "%WIN_DRV%\Windows\Panther" 2>nul
   copy /y "%INST_DRV%\SAN_I\Unattend.xml" "%WIN_DRV%\Windows\Panther\Unattend.xml" >nul 2>&1

@@ -208,6 +208,9 @@ def _collect_esp_and_installer_specs(
     pogo_ps = setup_complete_cmd.parent / "Ensure-SanPogoNode.ps1"
     if pogo_ps.is_file():
         inst_files.append(SourceFileSpec("SAN_I/Ensure-SanPogoNode.ps1", src_path=pogo_ps))
+    land_ps = setup_complete_cmd.parent / "Set-SanLandscape.ps1"
+    if land_ps.is_file():
+        inst_files.append(SourceFileSpec("SAN_I/Set-SanLandscape.ps1", src_path=land_ps))
     if unattend_xml is not None and unattend_xml.is_file():
         inst_files.append(SourceFileSpec("SAN_I/Unattend.xml", src_path=unattend_xml))
     if cert_dir.is_dir():
