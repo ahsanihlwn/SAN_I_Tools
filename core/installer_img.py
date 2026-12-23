@@ -212,6 +212,26 @@ class StreamingSparseWriter:
             blocks -= take
         self._pos += nbytes
 
+    def skip_to(self, target_byte_offset: int) -> None:
+        """Advance across unallocated disk space using CHUNK_TYPE_DONT_CARE (never for FS metadata)."""
+        if target_byte_offset < self._pos:
+            raise ValueError(f"Cannot skip backwards in sparse stream ({target_byte_offset} < {self._pos})")
+        nbytes = target_byte_offset - self._pos
+        if nbytes == 0:
+            return
+        if (nbytes % self.block_size) != 0:
+            raise ValueError(f"skip_to nbytes ({nbytes}) must be block-aligned ({self.block_size})")
+        blocks = nbytes // self.block_size
+        while blocks > 0:
+            take = min(blocks, 0x7FFFFFFF)
+            if self._pending_kind != CHUNK_TYPE_DONT_CARE or (self._pending_blocks + take) > 0x7FFFFFFF:
+                self._flush()
+                self._pending_kind = CHUNK_TYPE_DONT_CARE
+                self._pending_blocks = 0
+            self._pending_blocks += take
+            blocks -= take
+        self._pos += nbytes
+
     def seek_to(self, target_byte_offset: int) -> None:
         if target_byte_offset < self._pos:
             raise ValueError(f"Cannot seek backwards in sparse stream ({target_byte_offset} < {self._pos})")
@@ -920,11 +940,14 @@ def build_installer_sparse_image(
     sector_bytes: int = 4096,
     esp_mib: int = 1024,
     extra_headroom_mib: int = 256,
+    target_disk_bytes: int | None = None,
 ) -> dict:
     """
     Build a Nested GPT (4Kn or 512B) Virtual Installer Flashdisk containing:
       - Partition 1: SAN_ESP (FAT32, UEFI bootable WinPE + patched boot.wim)
       - Partition 2: SAN_INSTALLER (exFAT, streamed install.wim + $WinPEDriver$ + SAN_I/)
+      - Remaining space up to `target_disk_bytes` (when supplied): Unallocated Space with
+        Backup GPT placed at the exact physical end of `userdata`!
     directly into ONE Android Sparse (.simg) file with zero intermediate full copy!
     """
     if sector_bytes not in (512, 4096):
@@ -951,8 +974,13 @@ def build_installer_sparse_image(
     inst_sectors = inst_mib * mib_sectors
     inst_last = inst_first + inst_sectors - 1
 
-    # Leave 1 MiB trailer for Backup GPT
-    total_lbas = inst_last + 1 + mib_sectors
+    # Leave at least 1 MiB trailer for Backup GPT, or expand GPT to full target userdata size
+    min_total_lbas = inst_last + 1 + mib_sectors
+    if target_disk_bytes is not None and target_disk_bytes > min_total_lbas * sector_bytes:
+        aligned_target = (target_disk_bytes // sector_bytes) * sector_bytes
+        total_lbas = aligned_target // sector_bytes
+    else:
+        total_lbas = min_total_lbas
     disk_bytes = total_lbas * sector_bytes
     gpt_table_sectors = 16384 // sector_bytes
     first_usable = 2 + gpt_table_sectors
@@ -1022,9 +1050,13 @@ def build_installer_sparse_image(
         fat32.stream_to(writer, progress_cb=_on_progress)
         # 3. Partition 2: exFAT SAN_INSTALLER
         exfat.stream_to(writer, progress_cb=_on_progress)
-        # 4. Backup GPT at exact tail LBAs
+        # 4. Wipe 1 MiB past Partition 2 so unallocated space starts cleanly, then skip to Backup GPT
         tail_offset = disk_bytes - len(tail_gpt)
-        writer.seek_to(tail_offset)
+        wipe_end = min(tail_offset, writer.position + 1024 * 1024)
+        if wipe_end > writer.position:
+            writer.seek_to(wipe_end)
+        if tail_offset > writer.position:
+            writer.skip_to(tail_offset)
         writer.write_bytes(tail_gpt)
         sparse_rep = writer.summary()
 

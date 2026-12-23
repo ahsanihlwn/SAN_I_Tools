@@ -156,26 +156,6 @@ def cmd_deploy_virtual_disk(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_deploy_installer(args: argparse.Namespace) -> int:
-    b = _bundle_from_args(args)
-    work_dir = args.work_dir or (TOOLS_ROOT / "work" / b.codename / "virtual_installer")
-    boot_img = args.boot_img or b.boot_image_candidate
-    res = run_installer_sparse_deploy(
-        b,
-        windows_iso=args.iso,
-        work_dir=work_dir,
-        esp_mib=args.esp_mib,
-        allow_unsigned=args.allow_unsigned,
-        disable_testmode=args.no_testmode,
-        boot_image=boot_img if args.flash_boot else None,
-        boot_slot=args.slot,
-        do_flash=args.flash,
-        dry_run=args.dry_run,
-    )
-    print(json.dumps({k: v for k, v in res.items() if k != "plan"}, indent=2))
-    return 0
-
-
 def cmd_deploy_fastboot(args: argparse.Namespace) -> int:
     b = _bundle_from_args(args)
     work_dir = args.work_dir or (TOOLS_ROOT / "work" / b.codename / "fastboot_sparse")
@@ -207,9 +187,14 @@ def cmd_deploy_installer(args: argparse.Namespace) -> int:
         b,
         windows_iso=args.iso,
         work_dir=work_dir,
+        image_index=args.index,
         esp_mib=args.esp_mib,
+        boot_wim_override=args.boot_wim,
         allow_unsigned=args.allow_unsigned,
         disable_testmode=args.no_testmode,
+        local_account_oobe=(not args.online_account_oobe),
+        debug_usb=args.debug_usb,
+        target_disk_bytes=args.target_disk_bytes,
         boot_image=boot_img if args.flash_boot else None,
         boot_slot=args.slot,
         do_flash=args.flash,
@@ -327,9 +312,14 @@ def build_parser() -> argparse.ArgumentParser:
         "deploy-installer",
         help="Build compact ~8.2 GiB Virtual Installer Flashdisk (.simg, zero 28 GiB VHDX) & flash userdata",
     )
-    pi.add_argument("--iso", type=Path, required=True, help="Official Windows 11 ARM64 .iso (read-only)")
+    pi.add_argument("--iso", type=Path, required=True, help="Official Windows 11 ARM64 .iso (read-only) or extracted ISO directory")
+    pi.add_argument("--index", type=int, default=1, help="WIM/ESD edition index inside sources/install.wim (default: 1)")
+    pi.add_argument("--boot-wim", type=Path, help="Optional alternate boot.wim override")
     pi.add_argument("--esp-mib", type=int, default=1024, help="SAN_ESP FAT32 size in MiB (default: 1024)")
     pi.add_argument("--work-dir", type=Path, help="Working directory (needs only ~9-10 GiB free!)")
+    pi.add_argument("--target-disk-bytes", type=int, help="Explicit physical userdata size in bytes (auto-probed from fastboot if connected)")
+    pi.add_argument("--online-account-oobe", action="store_true", help="Do not write HideOnlineAccountScreens Local Account Unattend.xml")
+    pi.add_argument("--debug-usb", action="store_true", help="Diagnostic mode: exclude MUSB host driver and enable privileged USB CDC bridge (P13UsbConsole + p13usb.exe) at Windows startup")
     pi.add_argument("--allow-unsigned", action="store_true")
     pi.add_argument("--no-testmode", action="store_true")
     pi.add_argument("--flash", action="store_true", help="Flash Virtual Installer .simg to userdata via fastboot")

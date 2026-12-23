@@ -65,10 +65,29 @@ def _dismount_iso(iso_path: Path) -> None:
     subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, check=False)
 
 
-def _collect_driver_specs(bundle: ResolvedBoardBundle) -> list[SourceFileSpec]:
+def _collect_driver_specs(
+    bundle: ResolvedBoardBundle,
+    *,
+    exclude_names: set[str] | None = None,
+) -> tuple[list[SourceFileSpec], list[str]]:
+    """Stage all board drivers under SAN_I/Drivers/ (NOT $WinPEDriver$!).
+
+    Why: Windows Setup (`setup.exe`) automatically live-loads EVERY .inf under a
+    root `$WinPEDriver$` folder inside WinPE, which would hot-reinstall Touch and
+    attempt to load full_os drivers (WDDM GPU, Modem, Wi-Fi) inside WinPE!
+    Instead, `boot.wim` carries only `boot_critical` drivers, and our post-Setup
+    wrapper injects all exact declared INFs from `SAN_I\\Drivers\\` into the
+    newly installed offline Windows image right after Phase 1.
+    """
     specs: list[SourceFileSpec] = []
+    inf_rel_list: list[str] = []
+    skip_lower = {n.lower() for n in (exclude_names or set())}
     for drv in bundle.drivers:
+        if drv.name.lower() in skip_lower:
+            continue
         excl = {d.lower() for d in drv.exclude_dirs}
+        inf_rel_posix = drv.inf_path.relative_to(drv.source_dir).as_posix()
+        inf_rel_list.append(f"SAN_I\\Drivers\\{drv.name}\\{inf_rel_posix.replace('/', chr(92))}")
         for fp in sorted(drv.source_dir.rglob("*")):
             if not fp.is_file():
                 continue
@@ -77,8 +96,22 @@ def _collect_driver_specs(bundle: ResolvedBoardBundle) -> list[SourceFileSpec]:
                 continue
             specs.append(
                 SourceFileSpec(
-                    rel_path=f"$WinPEDriver$/{drv.name}/{rel.as_posix()}",
+                    rel_path=f"SAN_I/Drivers/{drv.name}/{rel.as_posix()}",
                     src_path=fp,
+                )
+            )
+    return specs, inf_rel_list
+
+
+def _collect_firmware_specs(bundle: ResolvedBoardBundle) -> list[SourceFileSpec]:
+    specs: list[SourceFileSpec] = []
+    for fw in bundle.firmware_files:
+        if fw.source_path.is_file():
+            rel = fw.target_rel.replace("\\", "/").lstrip("/")
+            specs.append(
+                SourceFileSpec(
+                    rel_path=f"SAN_I/Firmware/{rel}",
+                    src_path=fw.source_path,
                 )
             )
     return specs
@@ -93,18 +126,25 @@ def _collect_esp_and_installer_specs(
     cert_dir: Path,
     offline_reg: Path,
     setup_complete_cmd: Path,
+    unattend_xml: Path | None = None,
+    debug_usb: bool = False,
 ) -> tuple[list[SourceFileSpec], list[SourceFileSpec]]:
     esp_files: list[SourceFileSpec] = []
     inst_files: list[SourceFileSpec] = []
 
     # 1. Partition 1 (SAN_ESP FAT32): EFI bootloader + Fonts/Resources + boot.sdi + patched BCD + patched boot.wim
+    #    Exclude any pre-existing bootmgfw.efi so SAN I AutoBoot boots bootaa64.efi (Setup) before install
+    #    and switches automatically to Windows' newly created bootmgfw.efi after Setup!
     efi_dir = iso_root / "efi"
     if efi_dir.is_dir():
         for fp in sorted(efi_dir.rglob("*")):
             if not fp.is_file():
                 continue
             rel = fp.relative_to(iso_root).as_posix()
-            if rel.lower() == "efi/microsoft/boot/bcd":
+            low_rel = rel.lower()
+            if low_rel == "efi/microsoft/boot/bootmgfw.efi":
+                continue
+            if low_rel == "efi/microsoft/boot/bcd":
                 esp_files.append(SourceFileSpec("EFI/Microsoft/Boot/BCD", src_path=patched_bcd))
             else:
                 # Preserve exact UEFI casing for EFI/Boot/bootaa64.efi & Microsoft/Boot/*
@@ -131,14 +171,42 @@ def _collect_esp_and_installer_specs(
                     continue  # Already placed inside SAN_ESP FAT32 (avoid duplicating 608 MiB!)
                 inst_files.append(SourceFileSpec(rel, src_path=fp))
 
-    # Add all board ARM64 drivers under $WinPEDriver$/
-    inst_files.extend(_collect_driver_specs(bundle))
+    # Add all board ARM64 drivers under SAN_I/Drivers/ + exact INF manifest
+    exclude_drivers = {"MT6789_MUSB20_Host"} if debug_usb else set()
+    drv_specs, inf_rel_list = _collect_driver_specs(bundle, exclude_names=exclude_drivers)
+    inst_files.extend(drv_specs)
+    inst_files.append(
+        SourceFileSpec(
+            "SAN_I/driver_infs.txt",
+            data=("\r\n".join(inf_rel_list) + "\r\n").encode("ascii"),
+        )
+    )
 
-    # Add SAN_I/ post-Setup Test Mode handoff assets (certs + offline .reg + SetupComplete.cmd)
+    # Add declared runtime firmware files & companion tools under SAN_I/Firmware/<target_rel>
+    inst_files.extend(_collect_firmware_specs(bundle))
+
+    # Optional diagnostic USB CDC bridge (never bundled in release mode!)
+    if debug_usb:
+        ws_root = Path(__file__).resolve().parents[2]
+        dbg_sys = ws_root / "Build" / "WindowsUsbConsoleR39" / "Package" / "P13UsbConsole.sys"
+        dbg_exe = ws_root / "Build" / "WindowsInstalledUsbR64" / "p13usb.exe"
+        md_stat = ws_root / "FINAL_DRIVER" / "P13001L" / "MT6789" / "Windows" / "build" / "MT6789_Gen97_Modem" / "mtkmdstat.exe"
+        if not dbg_sys.is_file():
+            raise SanToolsError(f"Debug USB driver missing: {dbg_sys}")
+        if not dbg_exe.is_file():
+            raise SanToolsError(f"Debug USB agent missing: {dbg_exe}")
+        inst_files.append(SourceFileSpec("SAN_I/DebugUsb/P13UsbConsole.sys", src_path=dbg_sys))
+        inst_files.append(SourceFileSpec("SAN_I/DebugUsb/p13usb.exe", src_path=dbg_exe))
+        if md_stat.is_file():
+            inst_files.append(SourceFileSpec("SAN_I/DebugUsb/mtkmdstat.exe", src_path=md_stat))
+
+    # Add SAN_I/ post-Setup Test Mode & OOBE handoff assets
     if offline_reg.is_file():
         inst_files.append(SourceFileSpec("SAN_I/san_offline_certs.reg", src_path=offline_reg))
     if setup_complete_cmd.is_file():
         inst_files.append(SourceFileSpec("SAN_I/SetupComplete.cmd", src_path=setup_complete_cmd))
+    if unattend_xml is not None and unattend_xml.is_file():
+        inst_files.append(SourceFileSpec("SAN_I/Unattend.xml", src_path=unattend_xml))
     if cert_dir.is_dir():
         for cer in sorted(cert_dir.glob("*.cer")):
             inst_files.append(SourceFileSpec(f"SAN_I/Certs/{cer.name}", src_path=cer))
@@ -151,9 +219,14 @@ def run_installer_sparse_deploy(
     *,
     windows_iso: Path,
     work_dir: Path,
+    image_index: int = 1,
     esp_mib: int = 1024,
+    boot_wim_override: Path | None = None,
     allow_unsigned: bool = False,
     disable_testmode: bool = False,
+    local_account_oobe: bool = True,
+    debug_usb: bool = False,
+    target_disk_bytes: int | None = None,
     boot_image: Path | None = None,
     boot_slot: str = "boot_a",
     do_flash: bool = False,
@@ -168,7 +241,7 @@ def run_installer_sparse_deploy(
         transport="installer_sparse",
         disk_bytes=10 * (1024 ** 3),
         windows_iso=windows_iso,
-        image_index=1,
+        image_index=image_index,
         esp_mib=esp_mib,
         msr_mib=0,
         data_gib=0,
@@ -200,13 +273,18 @@ def run_installer_sparse_deploy(
 
     if os.name != "nt":
         raise SanToolsError("Patching boot.wim requires a Windows host (DISM / bcdedit).")
-    if not windows_iso.is_file():
-        raise SanToolsError(f"Windows ISO not found: {windows_iso}")
+    if not windows_iso.exists():
+        raise SanToolsError(f"Windows ISO or extracted ISO directory not found: {windows_iso}")
 
     tm = plan["test_mode"]
-    iso_drive = _mount_iso_readonly(windows_iso)
-    try:
+    mounted_iso = False
+    if windows_iso.is_dir():
+        iso_root = windows_iso.resolve()
+    else:
+        iso_drive = _mount_iso_readonly(windows_iso)
         iso_root = Path(f"{iso_drive}\\")
+        mounted_iso = True
+    try:
         print(f"[VirtualInstaller 1/3] Patching boot.wim + WinPE BCD from {iso_root} ...")
         cmd = [
             "powershell",
@@ -223,21 +301,32 @@ def run_installer_sparse_deploy(
             str(work_dir.resolve()),
             "-CertExportDir",
             str(cert_dir.resolve()),
+            "-ImageIndex",
+            str(image_index),
             "-BoardLabel",
             f"{bundle.bios_vendor} - {bundle.device_name}",
         ]
+        if boot_wim_override is not None:
+            if not boot_wim_override.is_file():
+                raise SanToolsError(f"Alternate --boot-wim not found: {boot_wim_override}")
+            cmd.extend(["-BootWimOverride", str(boot_wim_override.resolve())])
         if tm["enable_testsigning"]:
             cmd.append("-EnableTestMode")
         if tm["allow_unsigned_nointegritychecks"]:
             cmd.append("-AllowUnsigned")
         if tm["disable_target_hvci"]:
             cmd.append("-DisableTargetHvci")
+        if local_account_oobe:
+            cmd.append("-EnableLocalAccountOobe")
+        if debug_usb:
+            cmd.append("-EnableDebugUsb")
         subprocess.run(cmd, check=True)
 
         patched_wim = work_dir / "boot_patched.wim"
         patched_bcd = work_dir / "BCD_patched"
         offline_reg = work_dir / "san_offline_certs.reg"
         setup_complete = work_dir / "SetupComplete.cmd"
+        unattend_xml = work_dir / "Unattend.xml"
 
         esp_files, inst_files = _collect_esp_and_installer_specs(
             iso_root=iso_root,
@@ -247,7 +336,23 @@ def run_installer_sparse_deploy(
             cert_dir=cert_dir,
             offline_reg=offline_reg,
             setup_complete_cmd=setup_complete,
+            unattend_xml=unattend_xml if unattend_xml.is_file() else None,
+            debug_usb=debug_usb,
         )
+
+        # Auto-probe physical userdata size from fastboot when not explicitly provided
+        effective_target_bytes = target_disk_bytes
+        if effective_target_bytes is None and shutil.which("fastboot"):
+            try:
+                probe_geo = probe_fastboot_userdata_geometry(_find_fastboot())
+                if probe_geo.get("userdata_bytes", 0) > 0:
+                    effective_target_bytes = int(probe_geo["userdata_bytes"])
+                    print(
+                        f"      Detected physical userdata size from fastboot: "
+                        f"{effective_target_bytes / (1024**3):.2f} GiB (Backup GPT placed at physical end)"
+                    )
+            except Exception:
+                pass
 
         print(
             f"[VirtualInstaller 2/3] Streaming Virtual Installer Flashdisk -> {simg_path} "
@@ -259,6 +364,7 @@ def run_installer_sparse_deploy(
             installer_files=inst_files,
             sector_bytes=bundle.sector_bytes,
             esp_mib=esp_mib,
+            target_disk_bytes=effective_target_bytes,
         )
         sr = build_rep["sparse_report"]
         print(
@@ -271,7 +377,8 @@ def run_installer_sparse_deploy(
             if tmp.exists():
                 tmp.unlink()
     finally:
-        _dismount_iso(windows_iso)
+        if mounted_iso:
+            _dismount_iso(windows_iso)
 
     result: dict[str, Any] = {
         "status": "INSTALLER_SPARSE_BUILT",

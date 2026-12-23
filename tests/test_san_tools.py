@@ -358,7 +358,7 @@ class TestSanToolsCore(unittest.TestCase):
                 ],
                 installer_files=[
                     SourceFileSpec("sources/install.wim", data=b"MSWIM" + b"\x44" * 131072),
-                    SourceFileSpec("$WinPEDriver$/Bus/MtkUfshciBus.inf", data=b"[Version]\r\n"),
+                    SourceFileSpec("SAN_I/Drivers/Bus/MtkUfshciBus.inf", data=b"[Version]\r\n"),
                     SourceFileSpec("SAN_I/SetupComplete.cmd", data=b"@echo off\r\n"),
                 ],
                 sector_bytes=4096,
@@ -369,6 +369,29 @@ class TestSanToolsCore(unittest.TestCase):
             self.assertTrue(rep["sparse_verified"]["valid"])
             self.assertEqual(rep["gpt_verified"]["partitions"], ["SAN_ESP", "SAN_INSTALLER"])
             self.assertLess(rep["sparse_report"]["sparse_bytes"], 4 * 1024 * 1024)
+
+            # Also verify Backup GPT expansion to full physical userdata size (e.g. 2 GiB target -> huge unallocated tail)
+            simg_big = tdir / "installer_big.simg"
+            target_2g = 2 * 1024 * 1024 * 1024
+            rep_big = build_installer_sparse_image(
+                output_simg=simg_big,
+                esp_files=[
+                    SourceFileSpec("EFI/Boot/bootaa64.efi", data=b"MZ" + b"\x11" * 4096),
+                    SourceFileSpec("EFI/Microsoft/Boot/BCD", data=b"regf" + b"\x22" * 4096),
+                ],
+                installer_files=[
+                    SourceFileSpec("sources/install.wim", data=b"MSWIM" + b"\x44" * 65536),
+                ],
+                sector_bytes=4096,
+                esp_mib=300,
+                extra_headroom_mib=16,
+                target_disk_bytes=target_2g,
+            )
+            self.assertTrue(rep_big["gpt_verified"]["valid"])
+            self.assertTrue(rep_big["sparse_verified"]["valid"])
+            self.assertEqual(rep_big["sparse_report"]["logical_bytes"], target_2g)
+            self.assertLess(rep_big["sparse_report"]["sparse_bytes"], 4 * 1024 * 1024)
+            self.assertGreater(rep_big["sparse_verified"]["chunk_counts"]["dont_care"], 0)
 
     def test_powershell_scripts_parse_cleanly(self):
         if os.name != "nt":

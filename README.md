@@ -12,9 +12,10 @@
 - **Bounded Nested GPT Builder (`4096 B` UFS `4Kn` & `512 B` eMMC):** Creates `SAN_ESP` (512 MiB FAT32) + `MSR` (16 MiB) + `SAN_Windows` (`C:` NTFS) + optional `SAN_Data` (`D:` NTFS) strictly inside `userdata` with verified CRC32 headers.
 - **Pure-Python Fixed VHDX Generator (`4Kn` / `512 B`):** Builds `[MS-VHDX]`-compliant fixed virtual disks with exact `4096`-byte logical sectors for UFS **without requiring Hyper-V `New-VHD`**.
 - **Android Sparse Image (`.simg`) Encoder & Verifier:** Streams raw or Fixed VHDX payloads directly into `0xED26FF3A` sparse images, skipping empty blocks for fast `fastboot flash userdata`.
-- **Two High-Speed USB Deployment Paths:**
-  1. **Virtual Disk / UMS (`deploy-virtual-disk`)** — Exposes only `userdata` via Recovery ConfigFS (`scripts/Setup-RecoveryUms.sh`) or UEFI UMS (~30–40 MB/s on USB 2.0 HS).
-  2. **Fastboot Sparse (`deploy-fastboot`)** — Builds an offline 16 GiB VHDX, converts it to `.simg`, flashes via MediaTek LK Fastboot, and auto-extends `C:` to fill `userdata` on first boot.
+- **Three High-Speed USB Deployment Paths:**
+  1. **Virtual Bootable Installer (`deploy-installer`, Recommended — ~5 GiB `.simg`)** — Streams an **unmodified official Microsoft Windows 11 ARM64 `install.wim`** directly from a single ISO into a compact 4Kn/512B Nested GPT (`SAN_ESP` FAT32 + `SAN_INSTALL` exFAT) and flashes via Fastboot. On boot, WinPE runs an automated 8-stage setup (`diskpart` -> `dism /Apply-Image` -> `dism /Add-Driver` -> runtime firmware -> Target-Only Test Mode + `SetupComplete.cmd` -> `bcdboot` + `testsigning on` -> reboot into OOBE).
+  2. **Virtual Disk / UMS (`deploy-virtual-disk`)** — Exposes only `userdata` via Recovery ConfigFS (`scripts/Setup-RecoveryUms.sh`) or UEFI UMS (~30–40 MB/s on USB 2.0 HS).
+  3. **Offline Pre-Installed Fastboot Sparse (`deploy-fastboot`)** — Builds an offline 28 GiB Dynamic VHDX, converts it to `.simg`, flashes via MediaTek LK Fastboot, and auto-extends `C:` to fill `userdata` on first boot.
 - **Target-Only Test Mode Engine (`ZERO` Host PC Modification):**
   - Audits `.sys` / `.cat` Authenticode signatures and exports **only public `.cer`** certificates (never touches `.pfx` private keys).
   - Sets `testsigning on` strictly on target `S:\EFI\Microsoft\Boot\BCD`.
@@ -38,7 +39,16 @@
 .\san-tools.cmd --san-uefi ..\SAN_UEFI plan-gpt --disk-gib 128
 ```
 
-### 2. Deploy Path 1 — High-Speed Virtual Disk (UMS)
+### 2. Deploy Path 1 (Recommended) — Automated Single-ISO Virtual Installer (`deploy-installer`)
+```powershell
+# (A) Dry-run first (validates drivers, certs, and sparse layout):
+.\san-tools.cmd --san-uefi ..\SAN_UEFI --drivers-dir C:\path\to\arm64-drivers deploy-installer --iso D:\ISO\Win11_ARM64.iso --work-dir E:\SAN_I_Work --dry-run
+
+# (B) Build ~5 GiB .simg (streams unmodified official install.wim) & flash via Fastboot (Admin PowerShell):
+.\san-tools.cmd --san-uefi ..\SAN_UEFI --drivers-dir C:\path\to\arm64-drivers deploy-installer --iso D:\ISO\Win11_ARM64.iso --work-dir E:\SAN_I_Work --index 1 --flash
+```
+
+### 3. Deploy Path 2 — High-Speed Virtual Disk (UMS)
 ```powershell
 # (A) In Recovery with ADB root, expose ONLY userdata over USB Mass Storage:
 adb push scripts\Setup-RecoveryUms.sh /tmp/
@@ -54,7 +64,7 @@ adb shell sh /tmp/Setup-RecoveryUms.sh start
 .\san-tools.cmd --san-uefi ..\SAN_UEFI --drivers-dir C:\path\to\arm64-drivers deploy-virtual-disk --iso D:\ISO\Win11_ARM64.iso --disk 3
 ```
 
-### 3. Deploy Path 2 — High-Speed Fastboot Sparse (`.simg`)
+### 4. Deploy Path 3 — Offline Pre-Installed Fastboot Sparse (`.simg`)
 ```powershell
 # (A) Dry-run first:
 .\san-tools.cmd --san-uefi ..\SAN_UEFI --drivers-dir C:\path\to\arm64-drivers deploy-fastboot --iso D:\ISO\Win11_ARM64.iso --dry-run
@@ -63,7 +73,7 @@ adb shell sh /tmp/Setup-RecoveryUms.sh start
 .\san-tools.cmd --san-uefi ..\SAN_UEFI --drivers-dir C:\path\to\arm64-drivers deploy-fastboot --iso D:\ISO\Win11_ARM64.iso --flash --flash-boot
 ```
 
-### 4. Standalone Utility Commands
+### 5. Standalone Utility Commands
 ```powershell
 # Convert any raw image or Fixed VHDX payload -> Android Sparse .simg
 .\san-tools.cmd raw-to-sparse win11_4kn.vhdx win11_userdata.simg --block-size 4096

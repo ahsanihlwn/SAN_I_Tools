@@ -31,6 +31,10 @@ param(
     [switch]$EnableTestMode,
     [switch]$AllowUnsigned,
     [switch]$DisableTargetHvci,
+    [switch]$EnableLocalAccountOobe,
+    [switch]$EnableDebugUsb,
+    [int]$ImageIndex = 1,
+    [string]$BootWimOverride = "",
     [string]$BoardLabel = "RennsProject SAN I"
 )
 
@@ -49,7 +53,10 @@ $OfflineCertHelperCs = @"
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 public static class SanWinPeCertStore {
     private const uint CERT_STORE_PROV_REG = 4;
@@ -82,6 +89,115 @@ public static class SanWinPeCertStore {
         }
     }
 }
+
+public static class SanRegAclHelper {
+    private const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
+    private const uint TOKEN_QUERY = 0x0008;
+    private const uint SE_PRIVILEGE_ENABLED = 0x00000002;
+    private const uint REG_OPTION_BACKUP_RESTORE = 0x00000004;
+    private const uint READ_CONTROL = 0x00020000;
+    private const uint WRITE_DAC = 0x00040000;
+    private static readonly IntPtr HKEY_LOCAL_MACHINE = new IntPtr(unchecked((int)0x80000002));
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LUID {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TOKEN_PRIVILEGES {
+        public uint PrivilegeCount;
+        public LUID Luid;
+        public uint Attributes;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool LookupPrivilegeValueW(string lpSystemName, string lpName, out LUID lpLuid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, uint BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegCreateKeyExW(IntPtr hKey, string lpSubKey, int Reserved, string lpClass, uint dwOptions, uint samDesired, IntPtr lpSecurityAttributes, out IntPtr phkResult, out uint lpdwDisposition);
+
+    [DllImport("advapi32.dll")]
+    private static extern int RegSetKeySecurity(IntPtr hKey, uint SecurityInformation, byte[] pSecurityDescriptor);
+
+    private const uint DACL_SECURITY_INFORMATION = 0x00000004;
+
+    private static void EnablePrivilege(string name) {
+        IntPtr hToken;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out hToken)) {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "OpenProcessToken failed");
+        }
+        try {
+            LUID luid;
+            if (!LookupPrivilegeValueW(null, name, out luid)) {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "LookupPrivilegeValueW failed for " + name);
+            }
+            TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES {
+                PrivilegeCount = 1,
+                Luid = luid,
+                Attributes = SE_PRIVILEGE_ENABLED
+            };
+            if (!AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "AdjustTokenPrivileges failed for " + name);
+            }
+        } finally {
+            CloseHandle(hToken);
+        }
+    }
+
+    public static void GrantAdminFullControl(string hklmSubKeyPath) {
+        EnablePrivilege("SeBackupPrivilege");
+        EnablePrivilege("SeRestorePrivilege");
+        EnablePrivilege("SeTakeOwnershipPrivilege");
+
+        IntPtr hKey;
+        uint disp;
+        int rc = RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            hklmSubKeyPath,
+            0,
+            null,
+            REG_OPTION_BACKUP_RESTORE,
+            READ_CONTROL | WRITE_DAC,
+            IntPtr.Zero,
+            out hKey,
+            out disp
+        );
+        if (rc != 0) {
+            throw new System.ComponentModel.Win32Exception(rc, "RegCreateKeyExW(BACKUP_RESTORE) failed for HKLM\\" + hklmSubKeyPath);
+        }
+        using (var safe = new SafeRegistryHandle(hKey, true))
+        using (var key = RegistryKey.FromHandle(safe)) {
+            var sec = key.GetAccessControl(AccessControlSections.Access);
+            var adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            sec.AddAccessRule(new RegistryAccessRule(
+                adminSid,
+                RegistryRights.FullControl,
+                InheritanceFlags.ContainerInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow
+            ));
+            byte[] sdBytes = sec.GetSecurityDescriptorBinaryForm();
+            int secRc = RegSetKeySecurity(hKey, DACL_SECURITY_INFORMATION, sdBytes);
+            if (secRc != 0) {
+                throw new System.ComponentModel.Win32Exception(secRc, "RegSetKeySecurity failed for HKLM\\" + hklmSubKeyPath);
+            }
+        }
+    }
+}
 "@
 
 function Invoke-Checked {
@@ -94,20 +210,27 @@ function Invoke-Checked {
 }
 
 Assert-Administrator
+if (-not ([System.Management.Automation.PSTypeName]"SanWinPeCertStore").Type) {
+    Add-Type -TypeDefinition $OfflineCertHelperCs -Language CSharp
+}
 
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 $plan = Get-Content -LiteralPath $DriverPlanJson -Raw | ConvertFrom-Json
 
-$srcBootWim = Join-Path $IsoRoot "sources\boot.wim"
+$srcBootWim = if ($BootWimOverride) { $BootWimOverride } else { Join-Path $IsoRoot "sources\boot.wim" }
 $srcBcd = Join-Path $IsoRoot "efi\microsoft\boot\bcd"
 if (-not (Test-Path -LiteralPath $srcBootWim)) { throw "boot.wim not found at $srcBootWim" }
 if (-not (Test-Path -LiteralPath $srcBcd)) { throw "EFI BCD not found at $srcBcd" }
+if ($BootWimOverride) {
+    Write-Host "[Installer] Using WinRE-capable alternate boot.wim: $srcBootWim" -ForegroundColor Yellow
+}
 
 $patchedWim = Join-Path $WorkDir "boot_patched.wim"
 $patchedBcd = Join-Path $WorkDir "BCD_patched"
 $mountDir = Join-Path $WorkDir "winpe_mount"
 $regExport = Join-Path $WorkDir "san_offline_certs.reg"
 $setupCompleteOut = Join-Path $WorkDir "SetupComplete.cmd"
+$unattendOut = Join-Path $WorkDir "Unattend.xml"
 
 # 1. Patch WinPE EFI BCD (Enable Target-Only Test Mode for boot.wim)
 Write-Host "[Installer 1/4] Patching WinPE EFI BCD ($patchedBcd)..." -ForegroundColor Cyan
@@ -143,10 +266,72 @@ try {
     Invoke-Checked "dism.exe" @("/Mount-Image", "/ImageFile:$patchedWim", "/Index:2", "/MountDir:$mountDir")
     $wimMounted = $true
 
-    # 3. Inject all board drivers into WinPE Setup (UFS, Touch, Keyboard, Battery, etc.)
-    Write-Host "[Installer 3/4] Injecting board drivers into boot.wim Index 2..." -ForegroundColor Cyan
+    # 3a. Repair missing inbox MsHidKmdf.inf + DriverDatabase entries in WinPE
+    #     (Official 26100.1742 boot.wim ships hidvhf.inf + mshidkmdf.sys, but omits
+    #     Windows\INF\mshidkmdf.inf, FileRepository\mshidkmdf.inf_arm64_*, and its
+    #     SYSTEM\DriverDatabase entries, causing HID_DEVICE_SYSTEM_VHF / VHF touch
+    #     drivers to fail PnP installation!).
+    $mshidPkgName = $null
+    $mshidInstSysHive = $null
+    $hidFixDir = $null
+    $existingMshidRepo = Get-ChildItem -LiteralPath (Join-Path $mountDir "Windows\System32\DriverStore\FileRepository") -Directory -Filter "mshidkmdf.inf_*" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $existingMshidRepo -or -not (Test-Path -LiteralPath (Join-Path $mountDir "Windows\INF\mshidkmdf.inf"))) {
+        Write-Host "      [Repair] boot.wim is missing inbox mshidkmdf.inf DriverStore package (required by hidvhf.inf for VHF Touch)!" -ForegroundColor Yellow
+        $instWim = Join-Path $IsoRoot "sources\install.wim"
+        $sevenZip = $null
+        foreach ($cand7z in @("C:\Program Files\7-Zip\7z.exe", "C:\Program Files (x86)\7-Zip\7z.exe")) {
+            if (Test-Path -LiteralPath $cand7z) { $sevenZip = $cand7z; break }
+        }
+        if (-not $sevenZip) {
+            $cmd7z = Get-Command 7z -ErrorAction SilentlyContinue
+            if ($cmd7z) { $sevenZip = $cmd7z.Source }
+        }
+        if ($sevenZip -and (Test-Path -LiteralPath $instWim)) {
+            $hidFixDir = Join-Path $WorkDir ("mshid_fix_" + [guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Path $hidFixDir -Force | Out-Null
+            & $sevenZip x -y "-o$hidFixDir" $instWim `
+                "Windows\INF\mshidkmdf.inf" `
+                "Windows\System32\DriverStore\FileRepository\mshidkmdf.inf_*" `
+                "Windows\System32\config\SYSTEM" `
+                "1\Windows\INF\mshidkmdf.inf" `
+                "1\Windows\System32\DriverStore\FileRepository\mshidkmdf.inf_*" `
+                "1\Windows\System32\config\SYSTEM" 2>$null | Out-Null
+
+            $foundInf = Get-ChildItem -LiteralPath $hidFixDir -Filter "mshidkmdf.inf" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($foundInf) {
+                Copy-Item -LiteralPath $foundInf.FullName -Destination (Join-Path $mountDir "Windows\INF\mshidkmdf.inf") -Force
+            }
+            $foundRepoDir = Get-ChildItem -LiteralPath $hidFixDir -Filter "mshidkmdf.inf_*" -Recurse -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($foundRepoDir) {
+                $mshidPkgName = $foundRepoDir.Name
+                $repoRoot = Join-Path $mountDir "Windows\System32\DriverStore\FileRepository"
+                Invoke-Checked "takeown.exe" @("/F", $repoRoot, "/A")
+                Invoke-Checked "icacls.exe" @($repoRoot, "/grant", "*S-1-5-32-544:(OI)(CI)F")
+                $dstRepo = Join-Path $repoRoot $mshidPkgName
+                Copy-Item -LiteralPath $foundRepoDir.FullName -Destination $dstRepo -Recurse -Force
+                Write-Host "      + Restored FileRepository\$mshidPkgName from ISO install.wim" -ForegroundColor Green
+            }
+            $foundSys = Get-ChildItem -LiteralPath $hidFixDir -Filter "SYSTEM" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -eq "config" } | Select-Object -First 1
+            if ($foundSys) {
+                $mshidInstSysHive = $foundSys.FullName
+            }
+        }
+    }
+
+    # 3. Inject boot_critical board drivers ONLY into WinPE Setup (UFS, Touch, Keyboard, Battery, etc.)
+    #    Full OS drivers (GPU/Wi-Fi/BT/Audio/Camera/Modem) are injected into the installed Windows volume
+    #    right after Phase 1 via san_setup_wrapper.cmd so boot.wim RAMDISK stays lean and fast!
+    Write-Host "[Installer 3/4] Injecting boot_critical board drivers into boot.wim Index 2..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
     foreach ($drv in $plan.drivers) {
+        if ($drv.stage -ne "boot_critical") {
+            Write-Host "      - Deferring full_os driver to post-Phase-1 target OS: $($drv.name)" -ForegroundColor DarkGray
+            continue
+        }
+        if ($EnableDebugUsb -and $drv.name -eq "MT6789_MUSB20_Host") {
+            Write-Host "      - [DebugUSB] Skipping MT6789_MUSB20_Host so P13UsbConsole owns MUSB20" -ForegroundColor Yellow
+            continue
+        }
         $dst = Join-Path $stageDir $drv.name
         New-Item -ItemType Directory -Path $dst -Force | Out-Null
         $excl = @()
@@ -165,8 +350,17 @@ try {
                 Copy-Item -LiteralPath $_.FullName -Destination $outFile -Force
             }
         }
+        $infTarget = $null
+        if ($drv.inf) {
+            $cand = Join-Path $dst $drv.inf
+            if (Test-Path -LiteralPath $cand) { $infTarget = $cand }
+        }
         Write-Host "      + WinPE Driver: $($drv.name) ($($drv.stage))" -ForegroundColor Green
-        Invoke-Checked "dism.exe" @("/Image:$mountDir", "/Add-Driver", "/Driver:$dst", "/Recurse", "/ForceUnsigned")
+        if ($infTarget) {
+            Invoke-Checked "dism.exe" @("/Image:$mountDir", "/Add-Driver", "/Driver:$infTarget", "/ForceUnsigned")
+        } else {
+            Invoke-Checked "dism.exe" @("/Image:$mountDir", "/Add-Driver", "/Driver:$dst", "/Recurse", "/ForceUnsigned")
+        }
     }
 
     # 4. Inject Public Test Certs into WinPE SOFTWARE & export .reg for installed target OS
@@ -181,7 +375,6 @@ try {
     $regLines.Add("")
 
     if ($EnableTestMode -and $exportedCers.Count -gt 0) {
-        Add-Type -TypeDefinition $OfflineCertHelperCs -Language CSharp
         $swHive = Join-Path $mountDir "Windows\System32\config\SOFTWARE"
         Invoke-Checked "reg.exe" @("load", "HKLM\SAN_OFFLINE_SW", $swHive)
         $swLoaded = $true
@@ -215,131 +408,312 @@ try {
     }
     $regLines | Set-Content -LiteralPath $regExport -Encoding Unicode
 
+    $sysHive = Join-Path $mountDir "Windows\System32\config\SYSTEM"
+    Invoke-Checked "reg.exe" @("load", "HKLM\SAN_OFFLINE_SYS", $sysHive)
+    $sysLoaded = $true
     if ($DisableTargetHvci) {
-        $sysHive = Join-Path $mountDir "Windows\System32\config\SYSTEM"
-        Invoke-Checked "reg.exe" @("load", "HKLM\SAN_OFFLINE_SYS", $sysHive)
-        $sysLoaded = $true
         $hvciKey = "HKLM\SAN_OFFLINE_SYS\ControlSet001\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"
         Invoke-Checked "reg.exe" @("add", $hvciKey, "/v", "Enabled", "/t", "REG_DWORD", "/d", "0", "/f")
-        [GC]::Collect()
-        [GC]::WaitForPendingFinalizers()
-        Invoke-Checked "reg.exe" @("unload", "HKLM\SAN_OFFLINE_SYS")
-        $sysLoaded = $false
     }
+    # Allow Windows Setup in WinPE to install on custom MediaTek ARM64 UEFI hardware with
+    # Secure Boot disabled (required for test-signed board drivers). Does not alter activation/licensing.
+    $labCfg = "HKLM\SAN_OFFLINE_SYS\Setup\LabConfig"
+    Invoke-Checked "reg.exe" @("add", $labCfg, "/v", "BypassCPUCheck", "/t", "REG_DWORD", "/d", "1", "/f")
+    Invoke-Checked "reg.exe" @("add", $labCfg, "/v", "BypassSecureBootCheck", "/t", "REG_DWORD", "/d", "1", "/f")
+    Invoke-Checked "reg.exe" @("add", $labCfg, "/v", "BypassTPMCheck", "/t", "REG_DWORD", "/d", "1", "/f")
+
+    if ($mshidPkgName -and $mshidInstSysHive -and (Test-Path -LiteralPath $mshidInstSysHive)) {
+        Write-Host "      + Copying DriverDatabase entries for $mshidPkgName from ISO install.wim SYSTEM hive..." -ForegroundColor Green
+        [SanRegAclHelper]::GrantAdminFullControl("SAN_OFFLINE_SYS\DriverDatabase\DriverInfFiles")
+        [SanRegAclHelper]::GrantAdminFullControl("SAN_OFFLINE_SYS\DriverDatabase\DriverPackages")
+        Invoke-Checked "reg.exe" @("load", "HKLM\SAN_INST_SYS", $mshidInstSysHive)
+        try {
+            Invoke-Checked "reg.exe" @("copy", "HKLM\SAN_INST_SYS\DriverDatabase\DriverInfFiles\mshidkmdf.inf", "HKLM\SAN_OFFLINE_SYS\DriverDatabase\DriverInfFiles\mshidkmdf.inf", "/s", "/f")
+            Invoke-Checked "reg.exe" @("copy", "HKLM\SAN_INST_SYS\DriverDatabase\DriverPackages\$mshidPkgName", "HKLM\SAN_OFFLINE_SYS\DriverDatabase\DriverPackages\$mshidPkgName", "/s", "/f")
+            & reg.exe copy "HKLM\SAN_INST_SYS\ControlSet001\Services\mshidkmdf" "HKLM\SAN_OFFLINE_SYS\ControlSet001\Services\mshidkmdf" /s /f 2>$null | Out-Null
+            Invoke-Checked "reg.exe" @("query", "HKLM\SAN_OFFLINE_SYS\DriverDatabase\DriverInfFiles\mshidkmdf.inf")
+            Invoke-Checked "reg.exe" @("query", "HKLM\SAN_OFFLINE_SYS\DriverDatabase\DriverPackages\$mshidPkgName")
+        } finally {
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+            & reg.exe unload "HKLM\SAN_INST_SYS" 2>$null | Out-Null
+        }
+    }
+    if ($hidFixDir -and (Test-Path -LiteralPath $hidFixDir)) {
+        Remove-Item -LiteralPath $hidFixDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    Invoke-Checked "reg.exe" @("unload", "HKLM\SAN_OFFLINE_SYS")
+    $sysLoaded = $false
 
     # Write SetupComplete.cmd (copied into installed Windows by san_setup_wrapper.cmd)
-    @(
-        "@echo off",
-        "REM Auto-generated by RennsProject SAN_I_Tools ($BoardLabel)",
-        "if exist C:\Windows\SAN_I\firstboot.done goto :eof",
-        "for %%F in (C:\Windows\SAN_I\Certs\*.cer) do (",
-        "  certutil -addstore -f Root ""%%F"" >> C:\Windows\SAN_I\firstboot.log 2>&1",
-        "  certutil -addstore -f TrustedPublisher ""%%F"" >> C:\Windows\SAN_I\firstboot.log 2>&1",
-        ")",
-        "echo DONE > C:\Windows\SAN_I\firstboot.done"
-    ) | Set-Content -LiteralPath $setupCompleteOut -Encoding ASCII
+    $setupLines = New-Object System.Collections.Generic.List[string]
+    $setupLines.Add("@echo off")
+    $setupLines.Add("REM Auto-generated by RennsProject SAN_I_Tools ($BoardLabel)")
+    $setupLines.Add("if exist C:\Windows\SAN_I\firstboot.done goto :eof")
+    $setupLines.Add("mkdir C:\ProgramData\SAN-I\ModemOverlay 2>nul")
+    $setupLines.Add("for %%F in (C:\Windows\SAN_I\Certs\*.cer) do (")
+    $setupLines.Add("  certutil -addstore -f Root ""%%F"" >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    $setupLines.Add("  certutil -addstore -f TrustedPublisher ""%%F"" >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    $setupLines.Add(")")
+    $setupLines.Add("set TASK_OK=1")
+    if ($plan.PSObject.Properties["firmware_files"] -and $plan.firmware_files) {
+        foreach ($fw in $plan.firmware_files) {
+            if ($fw.startup_task) {
+                $relNorm = $fw.target_rel.Replace("/", "\").TrimStart("\")
+                $exePath = "C:\$relNorm"
+                $taskName = $fw.startup_task
+                $psReg = "`$t=New-ScheduledTaskTrigger -AtStartup; `$a=New-ScheduledTaskAction -Execute '$exePath'; `$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([timespan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); Register-ScheduledTask -TaskName '$taskName' -Action `$a -Trigger `$t -Settings `$s -User 'SYSTEM' -RunLevel Highest -Force | Out-Null; Start-ScheduledTask -TaskName '$taskName'"
+                $setupLines.Add("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ""$psReg"" >> C:\Windows\SAN_I\firstboot.log 2>&1")
+                $setupLines.Add("if errorlevel 1 set TASK_OK=0")
+            }
+        }
+    }
+    if ($EnableDebugUsb) {
+        $psDbg = "`$t=New-ScheduledTaskTrigger -AtStartup; `$a=New-ScheduledTaskAction -Execute 'C:\Windows\SAN_I\Tools\p13usb.exe' -Argument '--serve'; `$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([timespan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); Register-ScheduledTask -TaskName 'SAN-I USB Bridge' -Action `$a -Trigger `$t -Settings `$s -User 'SYSTEM' -RunLevel Highest -Force | Out-Null; Start-ScheduledTask -TaskName 'SAN-I USB Bridge'"
+        $setupLines.Add("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ""$psDbg"" >> C:\Windows\SAN_I\firstboot.log 2>&1")
+        $setupLines.Add("if errorlevel 1 set TASK_OK=0")
+    }
+    $setupLines.Add("if ""%TASK_OK%""==""1"" echo DONE > C:\Windows\SAN_I\firstboot.done")
+    $setupLines | Set-Content -LiteralPath $setupCompleteOut -Encoding ASCII
+
+    if ($EnableLocalAccountOobe) {
+        @"
+<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <OOBE>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+      </OOBE>
+    </component>
+  </settings>
+</unattend>
+"@ | Set-Content -LiteralPath $unattendOut -Encoding UTF8
+    } elseif (Test-Path -LiteralPath $unattendOut) {
+        Remove-Item -LiteralPath $unattendOut -Force -ErrorAction SilentlyContinue
+    }
 
     # Write san_setup_wrapper.cmd & winpeshl.ini into boot.wim Index 2
+    # Uses official Microsoft WinPE tools (diskpart + dism /Apply-Image + bcdboot + bcdedit)
+    # so installation completes deterministically in ONE clean pass without setup.exe ignoring
+    # /noreboot in WinPE, and works with ANY official unmodified Windows 11 ARM64 ISO!
     $sys32 = Join-Path $mountDir "Windows\System32"
     $allowUnsignedLine = if ($AllowUnsigned) { 'bcdedit /store "%ESP_DRV%\EFI\Microsoft\Boot\BCD" /set {default} nointegritychecks on' } else { "REM nointegritychecks not needed (all drivers test-signed)" }
     $wrapperCmd = @"
 @echo off
 setlocal enabledelayedexpansion
-title RennsProject SAN I - Windows 11 ARM64 Setup
+title RennsProject SAN I - Windows 11 ARM64 Installer
 echo ============================================================================
 echo  RennsProject SAN I Virtual Installer ($BoardLabel)
-echo ============================================================================
-echo  Tip: In Windows Setup, select the Unallocated Space on Disk 0 and click Next.
-echo  After Phase 1 finishes, SAN I will automatically inject all board drivers,
-echo  trust offline test certificates, disable HVCI, and enable Target Test Mode
-echo  before rebooting into Phase 2!
+echo  Official Unmodified Windows 11 ARM64 (Image Index $ImageIndex)
 echo ============================================================================
 echo.
-X:\sources\setup.exe /noreboot
-set SETUP_RC=%ERRORLEVEL%
-echo.
-echo [SAN I] Windows Setup exited with code %SETUP_RC%.
-
+echo [1/8] Initializing WinPE hardware drivers ^(UFS storage, touch, battery^)...
+wpeinit
+echo       Waiting for SAN_INSTALL volume ^(\sources\install.wim or .esd^)...
 set "INST_DRV="
-for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
-  if exist "%%D:\SAN_I\san_offline_certs.reg" set "INST_DRV=%%D:"
+set "INST_IMG="
+for /L %%T in (1,1,15) do (
+  if "!INST_IMG!"=="" (
+    for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
+      if exist "%%D:\sources\install.wim" (
+        set "INST_DRV=%%D:"
+        set "INST_IMG=%%D:\sources\install.wim"
+      ) else if exist "%%D:\sources\install.esd" (
+        set "INST_DRV=%%D:"
+        set "INST_IMG=%%D:\sources\install.esd"
+      )
+    )
+    if "!INST_IMG!"=="" ping -n 2 127.0.0.1 >nul
+  )
 )
-echo [SAN I] Installer Volume : %INST_DRV%
+echo       Installer Volume : %INST_DRV%
+echo       Windows Image    : %INST_IMG%
+if "%INST_IMG%"=="" (
+  echo [ERROR] Could not locate \sources\install.wim or \sources\install.esd!
+  goto :fail_shell
+)
 
 set "WIN_DRV="
 for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
   if exist "%%D:\Windows\System32\config\SYSTEM" (
     if not exist "%%D:\sources\install.wim" (
-      set "WIN_DRV=%%D:"
+      if not exist "%%D:\sources\install.esd" (
+        set "WIN_DRV=%%D:"
+      )
     )
   )
 )
-echo [SAN I] Target Windows   : %WIN_DRV%
 
-if "%WIN_DRV%"=="" (
-  echo [SAN I] No newly installed Windows volume found ^(Setup cancelled or not completed^).
-  echo [SAN I] Opening WinPE command prompt. Run `wpeutil reboot` to restart.
-  cmd.exe
-  exit /b 0
-)
-
-if not "%INST_DRV%"=="" (
-  if exist "%INST_DRV%\$WinPEDriver$" (
-    echo [1/5] Injecting board drivers into %WIN_DRV%\ ...
-    dism /Image:%WIN_DRV%\ /Add-Driver /Driver:"%INST_DRV%\$WinPEDriver$" /Recurse /ForceUnsigned
-  )
-  if exist "%INST_DRV%\SAN_I\san_offline_certs.reg" (
-    echo [2/5] Importing offline test certificates into %WIN_DRV%\ SOFTWARE hive...
-    reg load HKLM\SAN_OFFLINE_SW "%WIN_DRV%\Windows\System32\config\SOFTWARE"
-    reg import "%INST_DRV%\SAN_I\san_offline_certs.reg"
-    reg unload HKLM\SAN_OFFLINE_SW
-  )
-  echo [3/5] Disabling target HVCI in %WIN_DRV%\ SYSTEM hive...
-  reg load HKLM\SAN_OFFLINE_SYS "%WIN_DRV%\Windows\System32\config\SYSTEM"
-  reg add "HKLM\SAN_OFFLINE_SYS\ControlSet001\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" /v Enabled /t REG_DWORD /d 0 /f
-  reg unload HKLM\SAN_OFFLINE_SYS
-
-  echo [4/5] Copying SetupComplete.cmd and public certs to %WIN_DRV%\Windows\SAN_I ...
-  mkdir "%WIN_DRV%\Windows\SAN_I\Certs" 2>nul
-  mkdir "%WIN_DRV%\Windows\Setup\Scripts" 2>nul
-  copy /y "%INST_DRV%\SAN_I\Certs\*.cer" "%WIN_DRV%\Windows\SAN_I\Certs\" >nul 2>&1
-  copy /y "%INST_DRV%\SAN_I\SetupComplete.cmd" "%WIN_DRV%\Windows\Setup\Scripts\SetupComplete.cmd" >nul 2>&1
-)
-
-echo [5/5] Enabling Target-Only Test Mode on EFI Boot Manager BCD...
-set "ESP_DRV="
-for %%D in (S C D E F G H I J K L M N O P Q R T U V W Y Z) do (
-  if exist "%%D:\EFI\Microsoft\Boot\BCD" (
-    if not exist "%%D:\sources\install.wim" set "ESP_DRV=%%D:"
-  )
-)
-if "%ESP_DRV%"=="" (
+if not "%WIN_DRV%"=="" (
+  echo [2/8] Existing Windows volume detected at %WIN_DRV% ^(skipping repartition/apply^).
   (
     echo select disk 0
     echo select partition 1
-    echo assign letter=S
+    echo assign letter=S noerr
   ) > X:\san_mount_esp.txt
-  diskpart /s X:\san_mount_esp.txt >nul 2>&1
-  if exist "S:\EFI\Microsoft\Boot\BCD" set "ESP_DRV=S:"
-)
-echo [SAN I] Target ESP       : %ESP_DRV%
-if not "%ESP_DRV%"=="" (
-  bcdedit /store "%ESP_DRV%\EFI\Microsoft\Boot\BCD" /set {default} testsigning on
-  bcdedit /store "%ESP_DRV%\EFI\Microsoft\Boot\BCD" /set {bootmgr} testsigning on
-  bcdedit /store "%ESP_DRV%\EFI\Microsoft\Boot\BCD" /set {default} bootmenupolicy legacy
-  bcdedit /store "%ESP_DRV%\EFI\Microsoft\Boot\BCD" /set {default} recoveryenabled no
-  $allowUnsignedLine
-) else (
-  bcdedit /set {default} testsigning on
-  bcdedit /set {bootmgr} testsigning on
+  diskpart /s X:\san_mount_esp.txt
+  goto :post_apply
 )
 
 echo.
-echo [SAN I] All post-Setup steps completed cleanly! Rebooting into Windows 11 ARM64 in 5 seconds...
+echo [2/8] Partitioning unallocated space on Disk 0 ^(16 MiB MSR + NTFS Windows^)...
+(
+  echo select disk 0
+  echo select partition 1
+  echo assign letter=S noerr
+  echo select disk 0
+  echo create partition msr size=16
+  echo create partition primary
+  echo format quick fs=ntfs label="Windows"
+  echo assign letter=W
+) > X:\san_partition.txt
+diskpart /s X:\san_partition.txt
+if errorlevel 1 (
+  echo [ERROR] diskpart failed! Check Disk 0 layout below.
+  goto :fail_shell
+)
+if not exist "W:\" (
+  echo [ERROR] Target Windows volume W:\ was not mounted after diskpart!
+  goto :fail_shell
+)
+set "WIN_DRV=W:"
+
+echo.
+echo [3/8] Applying official unmodified Windows 11 ARM64 image ^(Index $ImageIndex^)...
+echo       Source : %INST_IMG%
+echo       Target : %WIN_DRV%\
+dism /Apply-Image /ImageFile:"%INST_IMG%" /Index:$ImageIndex /ApplyDir:%WIN_DRV%\
+if errorlevel 1 (
+  echo [ERROR] dism /Apply-Image failed with exit code !ERRORLEVEL!
+  goto :fail_shell
+)
+
+:post_apply
+mkdir "%WIN_DRV%\Windows\Temp" >nul 2>&1
+
+echo.
+echo [4/8] Injecting declared ARM64 board drivers into %WIN_DRV%\ ...
+if exist "%INST_DRV%\SAN_I\driver_infs.txt" (
+  for /f "usebackq delims=" %%I in ("%INST_DRV%\SAN_I\driver_infs.txt") do (
+    if exist "%INST_DRV%\%%I" (
+      echo       + %%I
+      dism /Image:%WIN_DRV%\ /ScratchDir:%WIN_DRV%\Windows\Temp /Add-Driver /Driver:"%INST_DRV%\%%I" /ForceUnsigned
+      if errorlevel 1 echo       [WARN] dism returned !ERRORLEVEL! for %%I
+    )
+  )
+) else if exist "%INST_DRV%\SAN_I\Drivers" (
+  dism /Image:%WIN_DRV%\ /ScratchDir:%WIN_DRV%\Windows\Temp /Add-Driver /Driver:"%INST_DRV%\SAN_I\Drivers" /Recurse /ForceUnsigned
+)
+
+echo.
+echo [5/8] Copying runtime firmware and companion tools into %WIN_DRV%\ ...
+if exist "%INST_DRV%\SAN_I\Firmware" (
+  xcopy /e /i /y "%INST_DRV%\SAN_I\Firmware\*" "%WIN_DRV%\"
+)
+if exist "%INST_DRV%\SAN_I\DebugUsb" (
+  echo       + [DebugUSB] Installing P13UsbConsole.sys + p13usb.exe + mtkmdstat.exe
+  mkdir "%WIN_DRV%\Windows\SAN_I\Tools" 2>nul
+  copy /y "%INST_DRV%\SAN_I\DebugUsb\P13UsbConsole.sys" "%WIN_DRV%\Windows\System32\drivers\P13UsbConsole.sys"
+  copy /y "%INST_DRV%\SAN_I\DebugUsb\p13usb.exe" "%WIN_DRV%\Windows\SAN_I\Tools\p13usb.exe"
+  if exist "%INST_DRV%\SAN_I\DebugUsb\mtkmdstat.exe" copy /y "%INST_DRV%\SAN_I\DebugUsb\mtkmdstat.exe" "%WIN_DRV%\Windows\SAN_I\Tools\mtkmdstat.exe"
+)
+
+echo.
+echo [6/8] Configuring offline test certificates, HVCI=0, SetupComplete & OOBE...
+if exist "%INST_DRV%\SAN_I\san_offline_certs.reg" (
+  reg load HKLM\SAN_OFFLINE_SW "%WIN_DRV%\Windows\System32\config\SOFTWARE"
+  reg import "%INST_DRV%\SAN_I\san_offline_certs.reg"
+  reg add "HKLM\SAN_OFFLINE_SW\Microsoft\Windows\CurrentVersion\RunOnce" /v SAN_I_FirstBoot /t REG_SZ /d "cmd.exe /c C:\Windows\Setup\Scripts\SetupComplete.cmd" /f
+  reg unload HKLM\SAN_OFFLINE_SW
+)
+reg load HKLM\SAN_OFFLINE_SYS "%WIN_DRV%\Windows\System32\config\SYSTEM"
+reg add "HKLM\SAN_OFFLINE_SYS\ControlSet001\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" /v Enabled /t REG_DWORD /d 0 /f
+reg unload HKLM\SAN_OFFLINE_SYS
+
+mkdir "%WIN_DRV%\Windows\SAN_I\Certs" 2>nul
+mkdir "%WIN_DRV%\Windows\Setup\Scripts" 2>nul
+if exist "%INST_DRV%\SAN_I\Certs\*.cer" copy /y "%INST_DRV%\SAN_I\Certs\*.cer" "%WIN_DRV%\Windows\SAN_I\Certs\" >nul 2>&1
+if exist "%INST_DRV%\SAN_I\SetupComplete.cmd" copy /y "%INST_DRV%\SAN_I\SetupComplete.cmd" "%WIN_DRV%\Windows\Setup\Scripts\SetupComplete.cmd" >nul 2>&1
+if exist "%INST_DRV%\SAN_I\Unattend.xml" (
+  mkdir "%WIN_DRV%\Windows\Panther" 2>nul
+  copy /y "%INST_DRV%\SAN_I\Unattend.xml" "%WIN_DRV%\Windows\Panther\Unattend.xml" >nul 2>&1
+)
+
+echo.
+echo [7/8] Installing UEFI Boot Manager ^(bcdboot^) & enabling Target Test Mode...
+set "ESP_DRV="
+if exist "S:\EFI\Boot\bootaa64.efi" set "ESP_DRV=S:"
+if "%ESP_DRV%"=="" (
+  mountvol S: /S >nul 2>&1
+  if exist "S:\EFI" set "ESP_DRV=S:"
+)
+if "%ESP_DRV%"=="" (
+  echo [ERROR] Could not mount SAN_ESP partition as S:!
+  goto :fail_shell
+)
+attrib -h -s -r "%ESP_DRV%\EFI\Microsoft\Boot\BCD" >nul 2>&1
+attrib -h -s -r "%ESP_DRV%\EFI\Microsoft\Boot\BCD.LOG*" >nul 2>&1
+del /f /q "%ESP_DRV%\EFI\Microsoft\Boot\BCD.winpe" >nul 2>&1
+ren "%ESP_DRV%\EFI\Microsoft\Boot\BCD" BCD.winpe >nul 2>&1
+del /f /q "%ESP_DRV%\EFI\Microsoft\Boot\BCD.LOG*" >nul 2>&1
+
+bcdboot "%WIN_DRV%\Windows" /s %ESP_DRV% /f UEFI
+if errorlevel 1 (
+  echo [ERROR] bcdboot failed with exit code !ERRORLEVEL!
+  goto :fail_shell
+)
+bcdedit /store "%ESP_DRV%\EFI\Microsoft\Boot\BCD" /set {default} testsigning on
+if errorlevel 1 (
+  echo [ERROR] bcdedit testsigning on ^(default^) failed!
+  goto :fail_shell
+)
+bcdedit /store "%ESP_DRV%\EFI\Microsoft\Boot\BCD" /set {bootmgr} testsigning on
+bcdedit /store "%ESP_DRV%\EFI\Microsoft\Boot\BCD" /set {default} bootmenupolicy legacy
+bcdedit /store "%ESP_DRV%\EFI\Microsoft\Boot\BCD" /set {default} recoveryenabled no
+$allowUnsignedLine
+
+echo.
+echo [8/8] Verifying target BCD Test Mode:
+bcdedit /store "%ESP_DRV%\EFI\Microsoft\Boot\BCD" /enum {default} | findstr /i "description device osdevice testsigning"
+echo.
+echo ============================================================================
+echo  [OK] Windows 11 ARM64 installation completed cleanly!
+echo       Rebooting into installed Windows 11 ARM64 in 5 seconds...
+echo ============================================================================
 ping -n 6 127.0.0.1 >nul
 wpeutil reboot
+exit /b 0
+
+:fail_shell
+echo.
+echo [SAN I] Installation halted due to an error above.
+echo [SAN I] Dropping to WinPE command prompt ^(run `wpeutil reboot` to restart^).
+cmd.exe
+exit /b 1
 "@
     $wrapperCmd | Set-Content -LiteralPath (Join-Path $sys32 "san_setup_wrapper.cmd") -Encoding ASCII
+
+    # Copy target ISO's ei.cfg / pid.txt into boot.wim X:\sources\ so cross-edition/Eval
+    # install.wim matches the exact Channel (e.g. Eval vs Retail) for License Terms lookup.
+    foreach ($metaFile in @("ei.cfg", "pid.txt")) {
+        $srcMeta = Join-Path $IsoRoot ("sources\" + $metaFile)
+        if (Test-Path -LiteralPath $srcMeta) {
+            Copy-Item -LiteralPath $srcMeta -Destination (Join-Path $mountDir ("sources\" + $metaFile)) -Force
+            Write-Host "      + Copied ISO sources\$metaFile into boot.wim X:\sources\" -ForegroundColor Green
+        }
+    }
+
+    # CRITICAL: Official Microsoft boot.wim Index 2 includes X:\setup.exe at root.
+    # winpeshl.exe checks X:\setup.exe BEFORE winpeshl.ini and completely ignores
+    # winpeshl.ini (skipping wpeinit & our post-Setup wrapper!) if X:\setup.exe exists.
+    $rootSetup = Join-Path $mountDir "setup.exe"
+    if (Test-Path -LiteralPath $rootSetup) {
+        Write-Host "      Renaming root X:\setup.exe -> setup_orig.exe so winpeshl.exe executes winpeshl.ini + wpeinit" -ForegroundColor Yellow
+        Rename-Item -LiteralPath $rootSetup -NewName "setup_orig.exe" -Force
+    }
 
     @(
         "[LaunchApps]",
