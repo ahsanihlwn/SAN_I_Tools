@@ -210,18 +210,37 @@ def run_fastboot_sparse_deploy(
         cmd.append("-AutoExtendFirstBoot")
     subprocess.run(cmd, check=True)
 
+    # Probe fastboot userdata geometry BEFORE sparse encoding so Nested GPT Backup
+    # can be relocated to the exact physical end of `userdata` (+20 KiB wire cost!).
+    fb = None
+    geo: dict[str, Any] = {}
+    target_ud_bytes: int | None = None
+    if do_flash:
+        fb = _find_fastboot()
+        geo = probe_fastboot_userdata_geometry(fb)
+        if geo["userdata_bytes"] > 0:
+            if geo["userdata_bytes"] < disk_bytes:
+                raise SanToolsError(
+                    f"Device userdata ({geo['userdata_bytes'] / (1024**3):.2f} GiB) is smaller than "
+                    f"staged sparse image ({disk_bytes / (1024**3):.2f} GiB)!"
+                )
+            if (geo["userdata_bytes"] % sparse_blk) == 0:
+                target_ud_bytes = geo["userdata_bytes"]
+
     # 3. Convert Dynamic/Fixed VHDX via BAT directly into Android Sparse (.simg)
     print(f"[FastbootSparse 3/4] Encoding Android Sparse Image ({sparse_blk} B blocks, BAT zero-skip) -> {simg_path}")
     sparse_rep = vhdx_to_sparse(
         vhdx_path,
         simg_path,
         block_size=sparse_blk,
+        target_disk_bytes=target_ud_bytes,
     )
     verify_sparse_image(simg_path)
     print(
         f"      Sparse OK: logical={sparse_rep['logical_bytes'] / (1024**3):.2f} GiB -> "
         f"wire={sparse_rep['sparse_bytes'] / (1024**3):.2f} GiB "
-        f"(ratio={sparse_rep['compression_ratio']}, chunks={sparse_rep['total_chunks']})"
+        f"(ratio={sparse_rep['compression_ratio']}, chunks={sparse_rep['total_chunks']}, "
+        f"gpt_relocated={sparse_rep.get('gpt_backup_relocated', False)})"
     )
 
     result: dict[str, Any] = {
@@ -240,14 +259,7 @@ def run_fastboot_sparse_deploy(
     print("[FastbootSparse 4/4] Running guarded High-Speed fastboot flash...")
     protected = bundle.defaults.get("safety", {}).get("protected_partitions", [])
     assert_partition_writable("userdata", "userdata_windows", protected)
-
-    fb = _find_fastboot()
-    geo = probe_fastboot_userdata_geometry(fb)
-    if geo["userdata_bytes"] > 0 and geo["userdata_bytes"] < disk_bytes:
-        raise SanToolsError(
-            f"Device userdata ({geo['userdata_bytes'] / (1024**3):.2f} GiB) is smaller than "
-            f"staged sparse image ({disk_bytes / (1024**3):.2f} GiB)!"
-        )
+    assert fb is not None
 
     subprocess.run([fb, "flash", "userdata", str(simg_path)], check=True)
     flashed_boot = None

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import struct
+import zlib
 
 SPARSE_HEADER_MAGIC = 0xED26FF3A
 SPARSE_MAJOR = 1
@@ -47,10 +48,16 @@ def raw_to_sparse(
     block_size: int = 4096,
     src_offset: int = 0,
     src_length: int | None = None,
-    treat_zero_as_dont_care: bool = True,
-    max_raw_chunk_blocks: int = 16384,  # 64 MiB per RAW chunk at 4 KiB blocks
+    treat_zero_as_dont_care: bool = False,
+    max_raw_chunk_blocks: int = 16384,  # 64 MiB per RAW/FILL chunk at 4 KiB blocks
 ) -> dict:
-    """Convert a raw image (or Fixed VHDX payload region) into an Android Sparse `.simg`."""
+    """
+    Convert a raw image (or Fixed VHDX payload region) into an Android Sparse `.simg`.
+
+    Zero blocks default to `CHUNK_TYPE_FILL(0)` (16 B on wire) so `fastboot flash`
+    explicitly zeroes them on flash instead of skipping them with DONT_CARE (which
+    would leave stale prior-partition bytes inside PE/NTFS/FAT files!).
+    """
     if block_size < 4096 or (block_size % 4096) != 0:
         raise SparseImageError(f"block_size ({block_size}) must be a positive multiple of 4096")
 
@@ -122,15 +129,22 @@ def raw_to_sparse(
             processed += to_read
 
             # Fast path: entire 4 MiB batch is all zeros
-            if (
-                treat_zero_as_dont_care
-                and to_read == batch_blocks
-                and buf == zero_batch
-            ):
-                if pending_kind != CHUNK_TYPE_DONT_CARE:
-                    flush_pending()
-                    pending_kind = CHUNK_TYPE_DONT_CARE
-                pending_blocks += to_read
+            if to_read == batch_blocks and buf == zero_batch:
+                if treat_zero_as_dont_care:
+                    if pending_kind != CHUNK_TYPE_DONT_CARE:
+                        flush_pending()
+                        pending_kind = CHUNK_TYPE_DONT_CARE
+                    pending_blocks += to_read
+                else:
+                    if (
+                        pending_kind != CHUNK_TYPE_FILL
+                        or pending_fill_val != 0
+                        or pending_blocks + to_read > max_raw_chunk_blocks
+                    ):
+                        flush_pending()
+                        pending_kind = CHUNK_TYPE_FILL
+                        pending_fill_val = 0
+                    pending_blocks += to_read
                 if processed >= next_progress:
                     print(
                         f"      ... sparse progress: {(processed * block_size) / (1024**3):.1f} / "
@@ -160,7 +174,11 @@ def raw_to_sparse(
                         pending_kind = CHUNK_TYPE_DONT_CARE
                     pending_blocks += 1
                 elif kind == CHUNK_TYPE_FILL:
-                    if pending_kind != CHUNK_TYPE_FILL or pending_fill_val != fill_v:
+                    if (
+                        pending_kind != CHUNK_TYPE_FILL
+                        or pending_fill_val != fill_v
+                        or pending_blocks >= max_raw_chunk_blocks
+                    ):
                         flush_pending()
                         pending_kind = CHUNK_TYPE_FILL
                         pending_fill_val = fill_v
@@ -214,18 +232,95 @@ def raw_to_sparse(
     }
 
 
+def _relocate_gpt_for_target(
+    blk0_buf: bytearray,
+    *,
+    block_size: int,
+    target_disk_bytes: int,
+) -> tuple[bytes, int] | None:
+    """
+    If `blk0_buf` begins with a valid Nested GPT (Protective MBR at LBA 0 + EFI PART
+    at LBA 1), relocate its Backup GPT to the exact end of `target_disk_bytes`:
+      - Updates PMBR 0xEE partition size_in_lba
+      - Updates Primary GPT AlternateLBA, LastUsableLBA, and HeaderCRC32 in-place
+      - Returns (backup_tail_bytes, old_tail_blocks) where `backup_tail_bytes` holds
+        [Backup Partition Entry Array || Backup GPT Header] sized `(entry_blocks + 1) * block_size`.
+    """
+    if len(blk0_buf) < 6 * block_size:
+        return None
+    lba1 = blk0_buf[block_size : 2 * block_size]
+    if lba1[0:8] != b"EFI PART":
+        return None
+
+    hdr_size = struct.unpack_from("<I", lba1, 12)[0]
+    if hdr_size < 92 or hdr_size > block_size:
+        return None
+    part_lba = struct.unpack_from("<Q", lba1, 72)[0]
+    num_entries = struct.unpack_from("<I", lba1, 80)[0]
+    entry_size = struct.unpack_from("<I", lba1, 84)[0]
+    entries_bytes = num_entries * entry_size
+    entry_blocks = (entries_bytes + block_size - 1) // block_size
+    if part_lba != 2 or entry_blocks == 0 or (2 + entry_blocks) * block_size > len(blk0_buf):
+        return None
+
+    total_target_blocks = target_disk_bytes // block_size
+    new_last_lba = total_target_blocks - 1
+    new_backup_entries_lba = new_last_lba - entry_blocks
+    new_last_usable_lba = new_backup_entries_lba - 1
+    first_usable = struct.unpack_from("<Q", lba1, 40)[0]
+    if new_last_usable_lba <= first_usable:
+        return None
+
+    # 1. Update Protective MBR (LBA 0) 0xEE entry size_in_lba
+    if blk0_buf[510:512] == b"\x55\xaa":
+        for p_idx in range(4):
+            off = 446 + p_idx * 16
+            if blk0_buf[off + 4] == 0xEE:
+                struct.pack_into("<I", blk0_buf, off + 12, min(0xFFFFFFFF, new_last_lba))
+                break
+
+    # 2. Patch Primary GPT Header (LBA 1) in-place & recompute HeaderCRC32
+    pri_hdr = bytearray(lba1[:hdr_size])
+    struct.pack_into("<Q", pri_hdr, 32, new_last_lba)        # AlternateLBA
+    struct.pack_into("<Q", pri_hdr, 48, new_last_usable_lba) # LastUsableLBA
+    struct.pack_into("<I", pri_hdr, 16, 0)
+    pri_crc = zlib.crc32(pri_hdr) & 0xFFFFFFFF
+    struct.pack_into("<I", pri_hdr, 16, pri_crc)
+    blk0_buf[block_size : block_size + hdr_size] = pri_hdr
+
+    # 3. Build Backup Partition Entries + Backup GPT Header for end of target disk
+    entries_raw = bytes(blk0_buf[2 * block_size : (2 + entry_blocks) * block_size])
+    bak_hdr = bytearray(pri_hdr)
+    struct.pack_into("<Q", bak_hdr, 24, new_last_lba)           # MyLBA
+    struct.pack_into("<Q", bak_hdr, 32, 1)                      # AlternateLBA
+    struct.pack_into("<Q", bak_hdr, 48, new_last_usable_lba)    # LastUsableLBA
+    struct.pack_into("<Q", bak_hdr, 72, new_backup_entries_lba) # PartitionEntryLBA
+    struct.pack_into("<I", bak_hdr, 16, 0)
+    bak_crc = zlib.crc32(bak_hdr) & 0xFFFFFFFF
+    struct.pack_into("<I", bak_hdr, 16, bak_crc)
+    bak_hdr_blk = bytes(bak_hdr) + b"\x00" * (block_size - hdr_size)
+
+    return entries_raw + bak_hdr_blk, (entry_blocks + 1)
+
+
 def vhdx_to_sparse(
     vhdx_path: Path,
     output_path: Path,
     *,
     block_size: int = 4096,
-    treat_zero_as_dont_care: bool = True,
-    max_raw_chunk_blocks: int = 16384,  # 64 MiB per RAW chunk at 4 KiB blocks
+    treat_zero_as_dont_care: bool = False,
+    max_raw_chunk_blocks: int = 16384,  # 64 MiB per RAW/FILL chunk at 4 KiB blocks
+    target_disk_bytes: int | None = None,
 ) -> dict:
     """
     Convert a Fixed OR Dynamic VHDX v1 directly into an Android Sparse `.simg` by
-    walking its Block Allocation Table (BAT). Unallocated BAT entries become instant
-    CHUNK_TYPE_DONT_CARE without touching disk!
+    walking its Block Allocation Table (BAT).
+
+    - Unallocated BAT blocks (never written by NTFS/FAT32) and the unallocated gap
+      before a relocated Backup GPT become instant `CHUNK_TYPE_DONT_CARE`.
+    - Zero 4 KiB blocks INSIDE allocated BAT blocks (e.g. zero-padded PE sections in
+      `ntoskrnl.exe`/`csrss.exe`, NTFS MFT, FAT tables, Registry hives) are emitted as
+      `CHUNK_TYPE_FILL(0)` (16 B on wire) so `fastboot flash` explicitly zeroes them!
     """
     from core.vhdx_builder import inspect_vhdx
 
@@ -243,7 +338,13 @@ def vhdx_to_sparse(
     if (vhdx_blk_sz % block_size) != 0 or (length % block_size) != 0:
         raise SparseImageError("VHDX block/virtual size must be a multiple of sparse block_size")
 
-    total_blocks = length // block_size
+    final_logical_bytes = length
+    if target_disk_bytes is not None and target_disk_bytes > length:
+        if (target_disk_bytes % block_size) != 0:
+            raise SparseImageError("target_disk_bytes must be a multiple of sparse block_size")
+        final_logical_bytes = target_disk_bytes
+
+    total_blocks = final_logical_bytes // block_size
     if total_blocks > 0xFFFFFFFF:
         raise SparseImageError("Input exceeds 32-bit Android sparse block count")
 
@@ -261,6 +362,9 @@ def vhdx_to_sparse(
     fill_blocks_written = 0
     skip_blocks_written = 0
     allocated_vhdx_blocks = 0
+    gpt_relocated = False
+    relocated_backup_tail: bytes | None = None
+    relocated_tail_blocks = 0
 
     with vhdx_path.open("rb") as src, output_path.open("wb") as dst:
         src.seek(vinfo["bat_offset"])
@@ -306,18 +410,10 @@ def vhdx_to_sparse(
             file_off = entry & ~0xFFFFF
 
             if state != 6:  # PAYLOAD_BLOCK_NOT_PRESENT / ZERO / UNMAPPED
-                kind = CHUNK_TYPE_DONT_CARE if treat_zero_as_dont_care else CHUNK_TYPE_FILL
-                if kind == CHUNK_TYPE_DONT_CARE:
-                    if pending_kind != CHUNK_TYPE_DONT_CARE:
-                        flush_pending()
-                        pending_kind = CHUNK_TYPE_DONT_CARE
-                    pending_blocks += blocks_per_vhdx_blk
-                else:
-                    if pending_kind != CHUNK_TYPE_FILL or pending_fill_val != 0:
-                        flush_pending()
-                        pending_kind = CHUNK_TYPE_FILL
-                        pending_fill_val = 0
-                    pending_blocks += blocks_per_vhdx_blk
+                if pending_kind != CHUNK_TYPE_DONT_CARE:
+                    flush_pending()
+                    pending_kind = CHUNK_TYPE_DONT_CARE
+                pending_blocks += blocks_per_vhdx_blk
             else:
                 if file_off < VHDX_PAYLOAD_OFFSET_MIN or (file_off + vhdx_blk_sz) > file_size:
                     raise SparseImageError(
@@ -329,11 +425,44 @@ def vhdx_to_sparse(
                 if len(buf) != vhdx_blk_sz:
                     raise SparseImageError(f"Unexpected EOF reading VHDX block {vb_idx}")
 
-                if treat_zero_as_dont_care and buf == zero_vhdx_blk:
-                    if pending_kind != CHUNK_TYPE_DONT_CARE:
-                        flush_pending()
-                        pending_kind = CHUNK_TYPE_DONT_CARE
-                    pending_blocks += blocks_per_vhdx_blk
+                # Relocate Nested GPT Backup to exact end of `target_disk_bytes`
+                if vb_idx == 0 and final_logical_bytes > length:
+                    patched = bytearray(buf)
+                    rel = _relocate_gpt_for_target(
+                        patched,
+                        block_size=block_size,
+                        target_disk_bytes=final_logical_bytes,
+                    )
+                    if rel is not None:
+                        relocated_backup_tail, relocated_tail_blocks = rel
+                        gpt_relocated = True
+                        buf = bytes(patched)
+                elif (
+                    vb_idx == num_vhdx_blocks - 1
+                    and gpt_relocated
+                    and relocated_tail_blocks > 0
+                    and relocated_tail_blocks <= blocks_per_vhdx_blk
+                ):
+                    # Clear stale VHDX-end Backup GPT so no phantom backup header sits mid-disk
+                    tail_bytes = relocated_tail_blocks * block_size
+                    buf = buf[: vhdx_blk_sz - tail_bytes] + (b"\x00" * tail_bytes)
+
+                if buf == zero_vhdx_blk:
+                    if treat_zero_as_dont_care:
+                        if pending_kind != CHUNK_TYPE_DONT_CARE:
+                            flush_pending()
+                            pending_kind = CHUNK_TYPE_DONT_CARE
+                        pending_blocks += blocks_per_vhdx_blk
+                    else:
+                        if (
+                            pending_kind != CHUNK_TYPE_FILL
+                            or pending_fill_val != 0
+                            or pending_blocks + blocks_per_vhdx_blk > max_raw_chunk_blocks
+                        ):
+                            flush_pending()
+                            pending_kind = CHUNK_TYPE_FILL
+                            pending_fill_val = 0
+                        pending_blocks += blocks_per_vhdx_blk
                 else:
                     for i in range(blocks_per_vhdx_blk):
                         blk = buf[i * block_size : (i + 1) * block_size]
@@ -355,7 +484,11 @@ def vhdx_to_sparse(
                                 pending_kind = CHUNK_TYPE_DONT_CARE
                             pending_blocks += 1
                         elif kind == CHUNK_TYPE_FILL:
-                            if pending_kind != CHUNK_TYPE_FILL or pending_fill_val != fill_v:
+                            if (
+                                pending_kind != CHUNK_TYPE_FILL
+                                or pending_fill_val != fill_v
+                                or pending_blocks >= max_raw_chunk_blocks
+                            ):
                                 flush_pending()
                                 pending_kind = CHUNK_TYPE_FILL
                                 pending_fill_val = fill_v
@@ -374,6 +507,27 @@ def vhdx_to_sparse(
                     flush=True,
                 )
                 next_progress += progress_step
+
+        if final_logical_bytes > length:
+            emitted_blocks = length // block_size
+            if gpt_relocated and relocated_backup_tail is not None:
+                gap_blocks = total_blocks - emitted_blocks - relocated_tail_blocks
+                if gap_blocks > 0:
+                    if pending_kind != CHUNK_TYPE_DONT_CARE:
+                        flush_pending()
+                        pending_kind = CHUNK_TYPE_DONT_CARE
+                    pending_blocks += gap_blocks
+                flush_pending()
+                pending_kind = CHUNK_TYPE_RAW
+                pending_raw_buf.extend(relocated_backup_tail)
+                pending_blocks = relocated_tail_blocks
+            else:
+                gap_blocks = total_blocks - emitted_blocks
+                if gap_blocks > 0:
+                    if pending_kind != CHUNK_TYPE_DONT_CARE:
+                        flush_pending()
+                        pending_kind = CHUNK_TYPE_DONT_CARE
+                    pending_blocks += gap_blocks
 
         flush_pending()
 
@@ -396,9 +550,11 @@ def vhdx_to_sparse(
     out_size = output_path.stat().st_size
     return {
         "output_path": str(output_path),
-        "logical_bytes": length,
+        "logical_bytes": final_logical_bytes,
+        "vhdx_virtual_bytes": length,
+        "gpt_backup_relocated": gpt_relocated,
         "sparse_bytes": out_size,
-        "compression_ratio": round(out_size / length, 4),
+        "compression_ratio": round(out_size / final_logical_bytes, 4),
         "block_size": block_size,
         "total_blocks": total_blocks,
         "total_chunks": total_chunks,

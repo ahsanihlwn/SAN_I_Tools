@@ -111,11 +111,12 @@ class TestSanToolsCore(unittest.TestCase):
                 fh.write(raw_blk)
 
             # Encode straight from VHDX payload -> Android Sparse .simg
+            # Zero blocks default to CHUNK_TYPE_FILL(0) so fastboot explicitly zeroes them!
             simg = tdir / "out.simg"
             enc = raw_to_sparse(vhdx, simg, block_size=4096, src_offset=VHDX_PAYLOAD_OFFSET, src_length=size)
             self.assertLess(enc["sparse_bytes"], 32768)  # 8 MiB mostly-zero disk compresses to < 32 KiB!
-            self.assertGreater(enc["dont_care_blocks"], 2000)
-            self.assertEqual(enc["fill_blocks"], 1)
+            self.assertEqual(enc["dont_care_blocks"], 0)
+            self.assertGreater(enc["fill_blocks"], 2000)
             self.assertEqual(enc["raw_blocks"], 2)
 
             ver = verify_sparse_image(simg)
@@ -175,7 +176,9 @@ class TestSanToolsCore(unittest.TestCase):
             self.assertEqual(enc["vhdx_allocated_blocks"], 2)
             self.assertEqual(enc["vhdx_total_blocks"], 4)
             self.assertEqual(enc["raw_blocks"], 1)
-            self.assertEqual(enc["fill_blocks"], 1)
+            # Zero blocks inside allocated BAT blocks MUST be CHUNK_TYPE_FILL(0), NOT DONT_CARE!
+            self.assertEqual(enc["fill_blocks"], 1023)
+            self.assertEqual(enc["dont_care_blocks"], 1024)
             self.assertTrue(verify_sparse_image(simg)["valid"])
 
             # Expanded raw image must place blk0 at offset 0, zeros at blocks 1..2, and blk3 at offset 6 MiB!
@@ -186,6 +189,81 @@ class TestSanToolsCore(unittest.TestCase):
             self.assertEqual(raw[0:blk_sz], bytes(blk0))
             self.assertEqual(raw[blk_sz : 3 * blk_sz], b"\x00" * (2 * blk_sz))
             self.assertEqual(raw[3 * blk_sz : 4 * blk_sz], bytes(blk3))
+
+    def test_vhdx_to_sparse_relocates_nested_gpt_backup_to_target_size(self):
+        import zlib
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            vhdx = tdir / "gpt_4kn.vhdx"
+            vhdx_sz = 8 * 1024 * 1024   # 8 MiB VHDX (2048 LBAs of 4096 B)
+            target_sz = 16 * 1024 * 1024  # 16 MiB target userdata (4096 LBAs of 4096 B)
+            blk_sz = 2 * 1024 * 1024
+            sec = 4096
+            create_dynamic_vhdx(vhdx, virtual_size_bytes=vhdx_sz, logical_sector_size=sec, physical_sector_size=sec)
+
+            # Build minimal valid 4Kn Nested GPT in VHDX block 0 (PMBR + Primary GPT + Entries)
+            blk0 = bytearray(blk_sz)
+            blk0[510:512] = b"\x55\xaa"
+            blk0[446 + 4] = 0xEE
+            struct.pack_into("<I", blk0, 446 + 12, (vhdx_sz // sec) - 1)
+
+            entries = bytearray(4 * sec)  # 128 * 128 B
+            entries[0:16] = b"\x28\x73\x2a\xc1\x1f\xf8\xd2\x11\xba\x4b\x00\xa0\xc9\x3e\xc9\x3b"  # ESP GUID
+            entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
+
+            hdr = bytearray(92)
+            hdr[0:8] = b"EFI PART"
+            struct.pack_into("<II", hdr, 8, 0x00010000, 92)
+            struct.pack_into("<QQQQ", hdr, 24, 1, (vhdx_sz // sec) - 1, 6, (vhdx_sz // sec) - 6)
+            struct.pack_into("<QIII", hdr, 72, 2, 128, 128, entries_crc)
+            struct.pack_into("<I", hdr, 16, zlib.crc32(hdr) & 0xFFFFFFFF)
+            blk0[sec : sec + 92] = hdr
+            blk0[2 * sec : 6 * sec] = entries
+
+            # Also put a stale backup marker at the end of VHDX block 3
+            blk3 = bytearray(blk_sz)
+            blk3[blk_sz - sec : blk_sz - sec + 8] = b"EFI PART"
+
+            with vhdx.open("r+b") as fh:
+                fh.seek(VHDX_PAYLOAD_OFFSET)
+                fh.write(blk0)
+                fh.write(blk3)
+                fh.seek(VHDX_BAT_OFFSET + 0 * 8)
+                fh.write(struct.pack("<Q", (VHDX_PAYLOAD_OFFSET & ~0xFFFFF) | 6))
+                fh.seek(VHDX_BAT_OFFSET + 3 * 8)
+                fh.write(struct.pack("<Q", ((VHDX_PAYLOAD_OFFSET + blk_sz) & ~0xFFFFF) | 6))
+
+            simg = tdir / "relocated.simg"
+            enc = vhdx_to_sparse(vhdx, simg, block_size=sec, target_disk_bytes=target_sz)
+            self.assertTrue(enc["gpt_backup_relocated"])
+            self.assertEqual(enc["logical_bytes"], target_sz)
+            self.assertTrue(verify_sparse_image(simg)["valid"])
+
+            expanded = tdir / "relocated.raw"
+            sparse_to_raw(simg, expanded)
+            raw = expanded.read_bytes()
+            self.assertEqual(len(raw), target_sz)
+            new_last = (target_sz // sec) - 1
+            # Primary GPT updated & CRC valid
+            pri = bytearray(raw[sec : sec + 92])
+            self.assertEqual(struct.unpack_from("<Q", pri, 32)[0], new_last)
+            self.assertEqual(struct.unpack_from("<Q", pri, 48)[0], new_last - 5)
+            saved_crc = struct.unpack_from("<I", pri, 16)[0]
+            struct.pack_into("<I", pri, 16, 0)
+            self.assertEqual(zlib.crc32(pri) & 0xFFFFFFFF, saved_crc)
+            # Stale 8 MiB tail cleared
+            self.assertEqual(raw[vhdx_sz - sec : vhdx_sz], b"\x00" * sec)
+            # Relocated Backup GPT at exact end of 16 MiB disk & CRC valid
+            bak = bytearray(raw[target_sz - sec : target_sz - sec + 92])
+            self.assertEqual(bak[0:8], b"EFI PART")
+            self.assertEqual(struct.unpack_from("<Q", bak, 24)[0], new_last)
+            self.assertEqual(struct.unpack_from("<Q", bak, 32)[0], 1)
+            self.assertEqual(struct.unpack_from("<Q", bak, 72)[0], new_last - 4)
+            bak_crc = struct.unpack_from("<I", bak, 16)[0]
+            struct.pack_into("<I", bak, 16, 0)
+            self.assertEqual(zlib.crc32(bak) & 0xFFFFFFFF, bak_crc)
+            self.assertEqual(raw[(new_last - 4) * sec : new_last * sec], bytes(entries))
 
     def test_safety_guard_blocks_protected_partitions_and_host_disks(self):
         defaults = load_defaults()

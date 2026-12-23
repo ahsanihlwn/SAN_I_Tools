@@ -282,8 +282,14 @@ try {
     Write-Host "[4/8] Applying Windows image (Index=$ImageIndex) -> $winRoot\ ..." -ForegroundColor Cyan
     Invoke-Checked "dism.exe" @("/Apply-Image", "/ImageFile:$installImage", "/Index:$ImageIndex", "/ApplyDir:$winRoot\")
 
-    # 5. Inject All Verified Drivers from FINAL_DRIVER
-    Write-Host "[5/8] Injecting FINAL_DRIVER packages into $winRoot\ ..." -ForegroundColor Cyan
+    # 5. Inject ALL Verified Drivers offline via DISM using exact declared .inf
+    #    Using the exact declared .inf prevents WinPE-only helper INFs from leaking
+    #    into Full Windows, while ensuring Wi-Fi, GPU, Audio, BT, Camera, Modem,
+    #    Touch, Battery, and Storage are all ready immediately on first boot!
+    Write-Host "[5/8] Injecting ALL FINAL_DRIVER packages offline into $winRoot\ ..." -ForegroundColor Cyan
+    $sanDir = Join-Path $winRoot "Windows\SAN_I"
+    New-Item -ItemType Directory -Path $sanDir -Force | Out-Null
+
     $stageDir = Join-Path $env:TEMP ("san_drv_stage_" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
     try {
@@ -307,7 +313,16 @@ try {
                 }
             }
             Write-Host "      + Driver: $($drv.name) ($($drv.stage))" -ForegroundColor Green
-            Invoke-Checked "dism.exe" @("/Image:$winRoot\", "/Add-Driver", "/Driver:$dst", "/Recurse", "/ForceUnsigned")
+            $infTarget = $null
+            if ($drv.inf) {
+                $cand = Join-Path $dst $drv.inf
+                if (Test-Path -LiteralPath $cand) { $infTarget = $cand }
+            }
+            if ($infTarget) {
+                Invoke-Checked "dism.exe" @("/Image:$winRoot\", "/Add-Driver", "/Driver:$infTarget", "/ForceUnsigned")
+            } else {
+                Invoke-Checked "dism.exe" @("/Image:$winRoot\", "/Add-Driver", "/Driver:$dst", "/Recurse", "/ForceUnsigned")
+            }
         }
     } finally {
         if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
@@ -334,9 +349,8 @@ try {
     Invoke-Checked "bcdedit.exe" @("/store", $bcdStore, "/set", "{default}", "bootmenupolicy", "legacy")
     Invoke-Checked "bcdedit.exe" @("/store", $bcdStore, "/set", "{default}", "description", "Windows 11 ARM64 ($BoardLabel)")
 
-    # 7. Offline Target Registry: Inject Public Test Certs (Root + TrustedPublisher) & Disable Target HVCI
-    Write-Host "[7/8] Configuring Offline Target Registry (Certs + HVCI) — ZERO host PC changes..." -ForegroundColor Cyan
-    $sanDir = Join-Path $winRoot "Windows\SAN_I"
+    # 7. Offline Target Registry: Trust Public Test Certs (Root + TrustedPublisher), RunOnce fallback & HVCI=0
+    Write-Host "[7/8] Configuring Offline Target Registry (Certs + HVCI + FirstBoot) — ZERO host PC changes..." -ForegroundColor Cyan
     $certTargetDir = Join-Path $sanDir "Certs"
     New-Item -ItemType Directory -Path $certTargetDir -Force | Out-Null
 
@@ -348,16 +362,20 @@ try {
         }
     }
 
-    if ($EnableTestMode -and $exportedCers.Count -gt 0) {
-        Add-Type -TypeDefinition $OfflineCertHelperCs -Language CSharp
+    if ($EnableTestMode -or $AutoExtendFirstBoot) {
         $swHivePath = Join-Path $winRoot "Windows\System32\config\SOFTWARE"
         Invoke-Checked "reg.exe" @("load", "HKLM\SAN_OFFLINE_SW", $swHivePath)
         $swHiveLoaded = $true
-        foreach ($cer in $exportedCers) {
-            Write-Host "      + Trusting public cert in offline target Root & TrustedPublisher: $($cer.Name)" -ForegroundColor Green
-            [SanOfflineCertStore]::AddCerToOfflineHive("SAN_OFFLINE_SW\Microsoft\SystemCertificates\ROOT", $cer.FullName)
-            [SanOfflineCertStore]::AddCerToOfflineHive("SAN_OFFLINE_SW\Microsoft\SystemCertificates\TrustedPublisher", $cer.FullName)
+        if ($EnableTestMode -and $exportedCers.Count -gt 0) {
+            Add-Type -TypeDefinition $OfflineCertHelperCs -Language CSharp
+            foreach ($cer in $exportedCers) {
+                Write-Host "      + Trusting public cert in offline target Root & TrustedPublisher: $($cer.Name)" -ForegroundColor Green
+                [SanOfflineCertStore]::AddCerToOfflineHive("SAN_OFFLINE_SW\Microsoft\SystemCertificates\ROOT", $cer.FullName)
+                [SanOfflineCertStore]::AddCerToOfflineHive("SAN_OFFLINE_SW\Microsoft\SystemCertificates\TrustedPublisher", $cer.FullName)
+            }
         }
+        # Register RunOnce fallback so even Retail ISOs that skip SetupComplete.cmd still extend C: & verify certs
+        Invoke-Checked "reg.exe" @("add", "HKLM\SAN_OFFLINE_SW\Microsoft\Windows\CurrentVersion\RunOnce", "/v", "SAN_I_FirstBoot", "/t", "REG_SZ", "/d", "cmd.exe /c C:\Windows\Setup\Scripts\SetupComplete.cmd", "/f")
         [GC]::Collect()
         [GC]::WaitForPendingFinalizers()
         Invoke-Checked "reg.exe" @("unload", "HKLM\SAN_OFFLINE_SW")

@@ -40,6 +40,7 @@ from core.gpt_builder import (
 from core.sparse_img import (
     CHUNK_HEADER_SIZE,
     CHUNK_TYPE_DONT_CARE,
+    CHUNK_TYPE_FILL,
     CHUNK_TYPE_RAW,
     SPARSE_HEADER_MAGIC,
     SPARSE_HEADER_SIZE,
@@ -171,6 +172,9 @@ class StreamingSparseWriter:
         if self._pending_kind == CHUNK_TYPE_DONT_CARE:
             self._fh.write(struct.pack("<HHII", CHUNK_TYPE_DONT_CARE, 0, self._pending_blocks, CHUNK_HEADER_SIZE))
             self._skip_blocks += self._pending_blocks
+        elif self._pending_kind == CHUNK_TYPE_FILL:
+            self._fh.write(struct.pack("<HHIII", CHUNK_TYPE_FILL, 0, self._pending_blocks, CHUNK_HEADER_SIZE + 4, 0))
+            self._skip_blocks += self._pending_blocks
         elif self._pending_kind == CHUNK_TYPE_RAW:
             cur_end = self._fh.tell()
             total_sz = CHUNK_HEADER_SIZE + self._pending_blocks * self.block_size
@@ -197,11 +201,15 @@ class StreamingSparseWriter:
         if (nbytes % self.block_size) != 0:
             raise ValueError(f"write_zeros nbytes ({nbytes}) must be block-aligned ({self.block_size})")
         blocks = nbytes // self.block_size
-        if self._pending_kind != CHUNK_TYPE_DONT_CARE:
-            self._flush()
-            self._pending_kind = CHUNK_TYPE_DONT_CARE
-            self._pending_blocks = 0
-        self._pending_blocks += blocks
+        # Always emit CHUNK_TYPE_FILL(0) so fastboot explicitly zeroes FAT/exFAT/GPT metadata!
+        while blocks > 0:
+            take = min(blocks, self.max_raw_chunk_blocks)
+            if self._pending_kind != CHUNK_TYPE_FILL or (self._pending_blocks + take) > self.max_raw_chunk_blocks:
+                self._flush()
+                self._pending_kind = CHUNK_TYPE_FILL
+                self._pending_blocks = 0
+            self._pending_blocks += take
+            blocks -= take
         self._pos += nbytes
 
     def seek_to(self, target_byte_offset: int) -> None:
