@@ -140,9 +140,22 @@ function Invoke-Checked {
 
 function Find-FreeDriveLetter {
     param([char[]]$Exclude = @())
-    $used = (Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object { [char]$_.DriveLetter }) + $Exclude
+    $usedList = New-Object System.Collections.Generic.HashSet[char]
+    foreach ($c in $Exclude) { [void]$usedList.Add([char]::ToUpperInvariant($c)) }
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+        if ($d.Name.Length -ge 1) { [void]$usedList.Add([char]::ToUpperInvariant($d.Name[0])) }
+    }
+    foreach ($p in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+        if ($p.Name.Length -eq 1) { [void]$usedList.Add([char]::ToUpperInvariant($p.Name[0])) }
+    }
+    foreach ($v in (Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter })) {
+        [void]$usedList.Add([char]::ToUpperInvariant([char]$v.DriveLetter))
+    }
+    foreach ($pt in (Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter })) {
+        [void]$usedList.Add([char]::ToUpperInvariant([char]$pt.DriveLetter))
+    }
     foreach ($c in [char[]]('W','V','U','T','S','R','Q','P','O','N','M','L','K','J','I','H')) {
-        if ($used -notcontains $c) { return $c }
+        if (-not $usedList.Contains($c)) { return $c }
     }
     throw "No free drive letters available for temporary target mount."
 }

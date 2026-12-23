@@ -146,6 +146,17 @@ def run_fastboot_sparse_deploy(
     # 1. Create Dynamic VHDX matching exact target logical sector size (4096B for UFS, 512B for eMMC)
     #    Uses 4 MiB initial size so HDDs never stall zero-filling 28+ GiB during Initialize-Disk!
     if vhdx_path.exists():
+        if os.name == "nt":
+            subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"Dismount-DiskImage -ImagePath '{vhdx_path.resolve()}' -ErrorAction SilentlyContinue | Out-Null",
+                ],
+                capture_output=True,
+                check=False,
+            )
         vhdx_path.unlink()
     print(f"[FastbootSparse 1/4] Creating Dynamic VHDX ({size_gib} GiB, logical={bundle.sector_bytes} B) -> {vhdx_path}")
     create_dynamic_vhdx(
