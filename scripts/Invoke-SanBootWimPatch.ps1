@@ -475,6 +475,55 @@ try {
         $setupLines.Add("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ""$psDbg"" >> C:\Windows\SAN_I\firstboot.log 2>&1")
         $setupLines.Add("if errorlevel 1 set TASK_OK=0")
     }
+    # Ensure Pogo Dock driver binds even on UEFI builds predating ACPI\SANI000F (creates ROOT\MIDUARTPOGO fallback if SANI000F absent)
+    $hasPogo = $false
+    foreach ($d in $plan.drivers) {
+        if ($d.name -eq "MID_UART_PogoDock") { $hasPogo = $true; break }
+    }
+    if ($hasPogo) {
+        $pogoPs = Join-Path $WorkDir "Ensure-SanPogoNode.ps1"
+        @"
+`$ErrorActionPreference = 'SilentlyContinue'
+`$hasAcpi = Get-PnpDevice | Where-Object { `$_.InstanceId -like 'ACPI\SANI000F*' }
+`$hasRoot = Get-PnpDevice | Where-Object { `$_.InstanceId -like 'ROOT\HIDCLASS*' -or `$_.HardwareID -contains 'ROOT\MIDUARTPOGO' }
+if (-not `$hasAcpi -and -not `$hasRoot) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SanRootDev {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct SP_DEVINFO_DATA { public uint cbSize; public Guid ClassGuid; public uint DevInst; public IntPtr Reserved; }
+  [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+  public static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid ClassGuid, IntPtr hwndParent);
+  [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+  public static extern bool SetupDiCreateDeviceInfoW(IntPtr DeviceInfoSet, string DeviceName, ref Guid ClassGuid, string DeviceDescription, IntPtr hwndParent, uint CreationFlags, ref SP_DEVINFO_DATA DeviceInfoData);
+  [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+  public static extern bool SetupDiSetDeviceRegistryPropertyW(IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData, uint Property, byte[] PropertyBuffer, uint PropertyBufferSize);
+  [DllImport("setupapi.dll", SetLastError=true)]
+  public static extern bool SetupDiCallClassInstaller(uint InstallFunction, IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData);
+  [DllImport("setupapi.dll", SetLastError=true)]
+  public static extern bool SetupDiDestroyDeviceInfoList(IntPtr DeviceInfoSet);
+  public static bool CreateRoot(string hidGuidStr, string hwid) {
+    Guid g = new Guid(hidGuidStr);
+    IntPtr set = SetupDiCreateDeviceInfoList(ref g, IntPtr.Zero);
+    if (set == new IntPtr(-1)) return false;
+    try {
+      SP_DEVINFO_DATA d = new SP_DEVINFO_DATA();
+      d.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+      if (!SetupDiCreateDeviceInfoW(set, "HIDClass", ref g, null, IntPtr.Zero, 1, ref d)) return false;
+      byte[] buf = System.Text.Encoding.Unicode.GetBytes(hwid + "\0\0");
+      if (!SetupDiSetDeviceRegistryPropertyW(set, ref d, 1, buf, (uint)buf.Length)) return false;
+      return SetupDiCallClassInstaller(0x19, set, ref d);
+    } finally { SetupDiDestroyDeviceInfoList(set); }
+  }
+}
+'@
+  [SanRootDev]::CreateRoot('745a17a0-74d3-11d0-b6fe-00a0c90f57da', 'ROOT\MIDUARTPOGO') | Out-Null
+  & pnputil.exe /scan-devices | Out-Null
+}
+"@ | Set-Content -LiteralPath $pogoPs -Encoding ASCII
+        $setupLines.Add("if exist C:\Windows\SAN_I\Tools\Ensure-SanPogoNode.ps1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Windows\SAN_I\Tools\Ensure-SanPogoNode.ps1 >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    }
     $setupLines.Add("if ""%TASK_OK%""==""1"" echo DONE > C:\Windows\SAN_I\firstboot.done")
     $setupLines | Set-Content -LiteralPath $setupCompleteOut -Encoding ASCII
 
@@ -634,9 +683,11 @@ reg add "HKLM\SAN_OFFLINE_SYS\ControlSet001\Control\DeviceGuard\Scenarios\Hyperv
 reg unload HKLM\SAN_OFFLINE_SYS
 
 mkdir "%WIN_DRV%\Windows\SAN_I\Certs" 2>nul
+mkdir "%WIN_DRV%\Windows\SAN_I\Tools" 2>nul
 mkdir "%WIN_DRV%\Windows\Setup\Scripts" 2>nul
 if exist "%INST_DRV%\SAN_I\Certs\*.cer" copy /y "%INST_DRV%\SAN_I\Certs\*.cer" "%WIN_DRV%\Windows\SAN_I\Certs\" >nul 2>&1
 if exist "%INST_DRV%\SAN_I\SetupComplete.cmd" copy /y "%INST_DRV%\SAN_I\SetupComplete.cmd" "%WIN_DRV%\Windows\Setup\Scripts\SetupComplete.cmd" >nul 2>&1
+if exist "%INST_DRV%\SAN_I\Ensure-SanPogoNode.ps1" copy /y "%INST_DRV%\SAN_I\Ensure-SanPogoNode.ps1" "%WIN_DRV%\Windows\SAN_I\Tools\Ensure-SanPogoNode.ps1" >nul 2>&1
 if exist "%INST_DRV%\SAN_I\Unattend.xml" (
   mkdir "%WIN_DRV%\Windows\Panther" 2>nul
   copy /y "%INST_DRV%\SAN_I\Unattend.xml" "%WIN_DRV%\Windows\Panther\Unattend.xml" >nul 2>&1

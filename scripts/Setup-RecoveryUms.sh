@@ -8,7 +8,7 @@
 # USB Flashdisk (~30-40 MB/s on USB 2.0 HS, 200+ MB/s on USB 3.0) — outer GPT,
 # super, nvram, nvdata, proinfo, persist, and lk remain 100% invisible to PC!
 #
-# Works across MediaTek, Qualcomm, Exynos recoveries that mount /config/usb_gadget.
+# Works on MediaTek ARM64 recoveries that mount /config/usb_gadget.
 # Usage (from adb shell in recovery):
 #   sh /tmp/Setup-RecoveryUms.sh start
 #   sh /tmp/Setup-RecoveryUms.sh stop

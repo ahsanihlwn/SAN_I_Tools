@@ -205,6 +205,9 @@ def _collect_esp_and_installer_specs(
         inst_files.append(SourceFileSpec("SAN_I/san_offline_certs.reg", src_path=offline_reg))
     if setup_complete_cmd.is_file():
         inst_files.append(SourceFileSpec("SAN_I/SetupComplete.cmd", src_path=setup_complete_cmd))
+    pogo_ps = setup_complete_cmd.parent / "Ensure-SanPogoNode.ps1"
+    if pogo_ps.is_file():
+        inst_files.append(SourceFileSpec("SAN_I/Ensure-SanPogoNode.ps1", src_path=pogo_ps))
     if unattend_xml is not None and unattend_xml.is_file():
         inst_files.append(SourceFileSpec("SAN_I/Unattend.xml", src_path=unattend_xml))
     if cert_dir.is_dir():
