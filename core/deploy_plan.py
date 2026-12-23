@@ -92,6 +92,16 @@ def build_deploy_plan(
             }
             for d in bundle.drivers
         ],
+        "firmware_files": [
+            {
+                "name": fw.name,
+                "source_path": str(fw.source_path),
+                "target_rel": fw.target_rel,
+                "startup_task": fw.startup_task,
+                "description": fw.description,
+            }
+            for fw in bundle.firmware_files
+        ],
     }
 
 

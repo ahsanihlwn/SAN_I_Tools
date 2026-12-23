@@ -328,6 +328,26 @@ try {
         if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
+    # 5b. Copy declared runtime firmware files & companion tools (e.g. Wi-Fi RAM firmware, Modem FSD)
+    $fwTasks = New-Object System.Collections.Generic.List[object]
+    if ($plan.PSObject.Properties["firmware_files"] -and $plan.firmware_files) {
+        foreach ($fw in $plan.firmware_files) {
+            if (Test-Path -LiteralPath $fw.source_path) {
+                $relNorm = $fw.target_rel.Replace("/", "\").TrimStart("\")
+                $dstFile = Join-Path $winRoot $relNorm
+                $dstParent = Split-Path -Parent $dstFile
+                if (-not (Test-Path -LiteralPath $dstParent)) {
+                    New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+                }
+                Copy-Item -LiteralPath $fw.source_path -Destination $dstFile -Force
+                Write-Host "      + Firmware/Tool: $($fw.name) -> C:\$relNorm" -ForegroundColor Green
+                if ($fw.startup_task) {
+                    $fwTasks.Add(@{ TaskName = $fw.startup_task; ExePath = "C:\$relNorm" }) | Out-Null
+                }
+            }
+        }
+    }
+
     # 6. Install UEFI Bootloader & Target-Only BCD + Test Mode
     Write-Host "[6/8] Installing UEFI Boot Manager -> $espRoot & configuring Target BCD..." -ForegroundColor Cyan
     Invoke-Checked "bcdboot.exe" @("$winRoot\Windows", "/s", $espRoot, "/f", "UEFI")
@@ -414,6 +434,10 @@ try {
         $lines.Add("  echo extend")
         $lines.Add(") > C:\Windows\SAN_I\extend_c.txt")
         $lines.Add("diskpart /s C:\Windows\SAN_I\extend_c.txt >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    }
+    foreach ($ft in $fwTasks) {
+        $lines.Add("schtasks /create /tn ""$($ft.TaskName)"" /tr ""$($ft.ExePath)"" /sc ONSTART /ru SYSTEM /rl HIGHEST /f >> C:\Windows\SAN_I\firstboot.log 2>&1")
+        $lines.Add("schtasks /run /tn ""$($ft.TaskName)"" >> C:\Windows\SAN_I\firstboot.log 2>&1")
     }
     $lines.Add("echo DONE > C:\Windows\SAN_I\firstboot.done")
     $lines | Set-Content -LiteralPath $setupCmd -Encoding ASCII

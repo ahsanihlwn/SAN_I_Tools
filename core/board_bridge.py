@@ -42,6 +42,15 @@ class ResolvedDriver:
 
 
 @dataclass
+class ResolvedFirmwareFile:
+    name: str
+    source_path: Path
+    target_rel: str
+    startup_task: str = ""
+    description: str = ""
+
+
+@dataclass
 class ResolvedBoardBundle:
     san_uefi_dir: Path
     final_driver_root: Path
@@ -63,6 +72,7 @@ class ResolvedBoardBundle:
     drivers: list[ResolvedDriver]
     defaults: dict[str, Any]
     usb_agent_meta: dict[str, Any]
+    firmware_files: list[ResolvedFirmwareFile] = field(default_factory=list)
 
 
 def load_defaults(path: Path | None = None) -> dict[str, Any]:
@@ -198,6 +208,37 @@ def resolve_board_bundle(
             )
         )
 
+    resolved_fw_files: list[ResolvedFirmwareFile] = []
+    for fw in cfg.winpe_meta.get("firmware_files", []):
+        fw_name = str(fw.get("name", "firmware"))
+        fw_src_str = str(fw.get("source", "")).strip()
+        fw_target = str(fw.get("target_rel", "")).strip().replace("\\", "/").lstrip("/")
+        fw_opt = bool(fw.get("optional", False))
+        fw_task = str(fw.get("startup_task", "")).strip()
+        if not fw_src_str or not fw_target:
+            continue
+        if fw_src_str.startswith("@WORKSPACE/"):
+            fw_path = (ws_root / fw_src_str[len("@WORKSPACE/"):]).resolve()
+        elif fw_src_str.startswith("@FINAL_DRIVER/"):
+            fw_path = (board_drv_root / fw_src_str[len("@FINAL_DRIVER/"):]).resolve()
+        else:
+            fw_path = (board_drv_root / fw_src_str).resolve()
+        if not fw_path.is_file():
+            if fw_opt:
+                continue
+            raise SanToolsError(
+                f"[{cfg.device_id}] Required runtime firmware file '{fw_name}' not found: {fw_path}"
+            )
+        resolved_fw_files.append(
+            ResolvedFirmwareFile(
+                name=fw_name,
+                source_path=fw_path,
+                target_rel=fw_target,
+                startup_task=fw_task,
+                description=str(fw.get("description", "")),
+            )
+        )
+
     boot_img_name = str(bi.get("output_name", f"boot-SAN-I-{b['codename']}.img"))
     cand_boot = san_dir / "out" / str(b["codename"]) / rev / boot_img_name
     if cand_boot.is_file():
@@ -237,4 +278,5 @@ def resolve_board_bundle(
         drivers=resolved_drivers,
         defaults=defaults,
         usb_agent_meta=dict(cfg.merged.get("usb_agent", {})),
+        firmware_files=resolved_fw_files,
     )
