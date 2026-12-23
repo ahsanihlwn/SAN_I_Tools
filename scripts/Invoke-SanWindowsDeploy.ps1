@@ -293,8 +293,8 @@ try {
             $excl = @()
             if ($drv.exclude_dirs) { $excl = @($drv.exclude_dirs | ForEach-Object { $_.ToLowerInvariant() }) }
             Get-ChildItem -LiteralPath $drv.source_dir -Recurse -File | ForEach-Object {
-                $rel = $_.FullName.Substring($drv.source_dir.Length).TrimStart('\','/')
-                $parts = $rel.Split('\','/')
+                $rel = $_.FullName.Substring($drv.source_dir.Length).TrimStart([char[]]@('\','/'))
+                $parts = $rel.Split([char[]]@('\','/'))
                 $skip = $false
                 for ($i = 0; $i -lt $parts.Length - 1; $i++) {
                     if ($excl -contains $parts[$i].ToLowerInvariant()) { $skip = $true; break }
