@@ -465,6 +465,9 @@ try {
     $setupLines.Add("powercfg /setdcvalueindex SCHEME_CURRENT SUB_BATTERY BATACTIONCRIT 3 >> C:\Windows\SAN_I\firstboot.log 2>&1")
     $setupLines.Add("powercfg /setactive SCHEME_CURRENT >> C:\Windows\SAN_I\firstboot.log 2>&1")
     $setupLines.Add("reg add ""HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power"" /v HiberbootEnabled /t REG_DWORD /d 0 /f >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    $setupLines.Add("REM Ensure WWAN AutoConfig starts automatically from first boot so Cellular/SIM initializes without reboot")
+    $setupLines.Add("sc config WwanSvc start= auto >> C:\Windows\SAN_I\firstboot.log 2>&1")
+    $setupLines.Add("net start WwanSvc >> C:\Windows\SAN_I\firstboot.log 2>&1")
     $setupLines.Add("set TASK_OK=1")
     if ($plan.PSObject.Properties["firmware_files"] -and $plan.firmware_files) {
         foreach ($fw in $plan.firmware_files) {
@@ -472,7 +475,7 @@ try {
                 $relNorm = $fw.target_rel.Replace("/", "\").TrimStart("\")
                 $exePath = "C:\$relNorm"
                 $taskName = $fw.startup_task
-                $psReg = "`$t=New-ScheduledTaskTrigger -AtStartup; `$a=New-ScheduledTaskAction -Execute '$exePath'; `$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([timespan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); Register-ScheduledTask -TaskName '$taskName' -Action `$a -Trigger `$t -Settings `$s -User 'SYSTEM' -RunLevel Highest -Force | Out-Null; Start-ScheduledTask -TaskName '$taskName'"
+                $psReg = "`$t1=New-ScheduledTaskTrigger -AtStartup; `$t2=New-ScheduledTaskTrigger -AtLogOn; `$a=New-ScheduledTaskAction -Execute '$exePath'; `$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([timespan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); Register-ScheduledTask -TaskName '$taskName' -Action `$a -Trigger @(`$t1,`$t2) -Settings `$s -User 'SYSTEM' -RunLevel Highest -Force | Out-Null; Start-ScheduledTask -TaskName '$taskName'"
                 $setupLines.Add("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ""$psReg"" >> C:\Windows\SAN_I\firstboot.log 2>&1")
                 $setupLines.Add("if errorlevel 1 set TASK_OK=0")
             }
@@ -750,6 +753,7 @@ reg add "HKLM\SAN_OFFLINE_SYS\ControlSet001\Control\DeviceGuard\Scenarios\Hyperv
 reg add "HKLM\SAN_OFFLINE_SYS\ControlSet001\Control\Session Manager\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f
 reg add "HKLM\SAN_OFFLINE_SYS\ControlSet001\Control\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f
 reg add "HKLM\SAN_OFFLINE_SYS\ControlSet001\Control\Power" /v HibernateEnabledDefault /t REG_DWORD /d 0 /f
+reg add "HKLM\SAN_OFFLINE_SYS\ControlSet001\Services\WwanSvc" /v Start /t REG_DWORD /d 2 /f
 reg unload HKLM\SAN_OFFLINE_SYS
 
 mkdir "%WIN_DRV%\Windows\SAN_I\Certs" 2>nul
